@@ -51,10 +51,10 @@ impl Map {
         }
         Map { view, w, h, xlog, ylog }
     }
-    fn xr(&self) -> (f64, f64) {
+    pub fn xr(&self) -> (f64, f64) {
         if self.xlog { (self.view.xmin.ln(), self.view.xmax.ln()) } else { (self.view.xmin, self.view.xmax) }
     }
-    fn yr(&self) -> (f64, f64) {
+    pub fn yr(&self) -> (f64, f64) {
         if self.ylog { (self.view.ymin.ln(), self.view.ymax.ln()) } else { (self.view.ymin, self.view.ymax) }
     }
     pub fn px(&self, x: f64) -> f64 {
@@ -161,6 +161,7 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Prim> {
     let mut out = Vec::new();
     let (wf, hf) = (w as f64, h as f64);
     let jump = 8.0 * wf.max(hf);
+    let gpu_on = it.scene.gpu.unwrap_or_else(crate::gpu::global);
     for (k, item) in items.iter().enumerate() {
         let pick = |st: &Style, j: usize| {
             let c = st.color.unwrap_or(PALETTE[(k + j) % PALETTE.len()]);
@@ -201,10 +202,20 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Prim> {
                 out.push(Prim::Line { pts, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
             }
             Item::Implicit { f, style } => {
-                let gx = ((w / 4) as usize).max(8);
-                let gy = ((h / 4) as usize).max(8);
+                let mut gx = ((w / 4) as usize).max(8);
+                let mut gy = ((h / 4) as usize).max(8);
+                // on the GPU the grid can be 4x denser (2 px cells) at no real cost
+                let mut gpu_vals: Option<Vec<f64>> = None;
+                if let (true, Callable::Fast(p)) = (gpu_on, f) {
+                    let (g2x, g2y) = (((w / 2) as usize).max(8), ((h / 2) as usize).max(8));
+                    if let Some(v) = crate::gpu::eval_grid(p, &map, g2x + 1, g2y + 1, (0.0, 0.0), (wf / g2x as f64, hf / g2y as f64)) {
+                        gx = g2x;
+                        gy = g2y;
+                        gpu_vals = Some(v.into_iter().map(f64::from).collect());
+                    }
+                }
                 let (cw, ch) = (wf / gx as f64, hf / gy as f64);
-                let vals: Vec<f64> = match f {
+                let vals: Vec<f64> = if let Some(v) = gpu_vals { v } else { match f {
                     Callable::Fast(p) => par_map((gx + 1) * (gy + 1), |i| {
                         let (r, c) = (i / (gx + 1), i % (gx + 1));
                         p.eval(&[map.wx(c as f64 * cw), map.wy(r as f64 * ch)])
@@ -218,7 +229,7 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Prim> {
                         }
                         o
                     }
-                };
+                } };
                 let at = |r: usize, c: usize| vals[r * (gx + 1) + c];
                 let mut segs = Vec::new();
                 for r in 0..gy {
@@ -252,7 +263,12 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Prim> {
             Item::Region { f, style } => {
                 let (wi, hi) = (w as usize, h as usize);
                 let truthy = |v: f64| v != 0.0 && !v.is_nan();
+                let gpu_mask = match (gpu_on, f) {
+                    (true, Callable::Fast(p)) => crate::gpu::eval_grid(p, &map, wi, hi, (0.5, 0.5), (1.0, 1.0)),
+                    _ => None,
+                };
                 let mask: Vec<u8> = match f {
+                    Callable::Fast(_) if gpu_mask.is_some() => gpu_mask.unwrap().into_iter().map(|v| (v != 0.0 && !v.is_nan()) as u8).collect(),
                     Callable::Fast(p) => par_map(wi * hi, |i| {
                         let (r, c) = (i / wi, i % wi);
                         truthy(p.eval(&[map.wx(c as f64 + 0.5), map.wy(r as f64 + 0.5)])) as u8 as f64

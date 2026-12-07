@@ -26,11 +26,11 @@ A Desmos-inspired programming language where graphing is built in. Write real pr
 | Plot kinds: `plot`, `parametric`, `implicit`, `points`, `line` | working |
 | SVG and PNG output (`gl run file.gl --svg a.svg --png a.png`) | working |
 | `gl build file.gl -o app` standalone executable: bundles the program into a copy of the runtime; running it opens a graph-only window | working |
-| WGSL transpiler for the fast path (`Program::to_wgsl`) | working, tested; not yet wired to a GPU |
+| GLSL / WGSL transpilers for the fast path (`Program::to_glsl`, `to_wgsl`) | working, tested |
 | Interactive window, written from scratch (raw X11 protocol over the socket, zero crates): drag to pan, scroll/+/- to zoom, arrows, `r` reset, `q`/Esc quit, resize, tick labels | working on X11 / XWayland (tested on a real X server) |
 | Code editor pane with live preview (`gl edit file.gl`): typing re-runs the program and updates the graph; syntax colours, line numbers, auto-indent, errors and `print` output shown below the code | working |
 | Native Wayland backend | not built yet (Ubuntu's Wayland session runs the X11 window through XWayland) |
-| GPU evaluation | **not built yet** (rendering is CPU, multithreaded) |
+| GPU evaluation (opt-in): inequality fills and implicit curves are evaluated by the GPU through EGL + OpenGL ES 3, loaded at run time with no crates; falls back to the CPU | working; verified against the CPU on Mesa llvmpipe (software GL), **not yet measured on real GPU hardware** |
 
 ## Quick start
 
@@ -73,6 +73,7 @@ write_file("fib.txt", join(table, "\n"));
 - Equations: any statement `lhs = rhs;` whose left side is not a variable or index is an implicit curve (`lhs - rhs = 0`); so are `plot lhs = rhs;`, `implicit lhs = rhs;` and `|x, y| lhs = rhs`. `plot y = expr;` is an ordinary function plot. A plain `y = 3;` stays an assignment.
 - Simulations: `ticker(step, hz)` registers a function that is called `hz` times a second (default 60, max 240) with `dt`, the seconds since the last call (a step taking no parameters is fine too). Everything the step plots (`points`, `plot`, `line`, ...) lasts **one frame**; what the main program drew stays. State lives in ordinary variables, so `x += vx*dt;` works. `stop_ticker()` ends it, `sim_time()` is the simulated time, and an error in the step stops the ticker and is shown. Space (graph focus) or F6 pauses. In the editor the preview step is limited to 250 ms; editing re-runs the program from the start. `gl run sim.gl --png out.png --steps 120 [--dt 0.016]` fast-forwards for a picture. See `examples/bounce.gl` and `examples/wave.gl`.
 - Lists in plots: when a plotted expression uses a list of numbers (`a*x`, `a*sin(x) + b`), it expands into one compiled curve per element; several lists must have equal length. Palette colours cycle across the curves.
+- **GPU.** Opt in with `gpu(true);` in the program, `gl run file.gl --gpu`, `gl edit file.gl --gpu` or `GRAPHLANG_GPU=1` (`gpu(false)` / `--no-gpu` force it off). `gpu_info()` returns the renderer name, or why the GPU is unavailable. What runs there: the per-pixel evaluation of inequality fills and the grid evaluation of implicit curves (which also get a 4x denser grid, so they come out smoother), for any expression the compiler turns into bytecode (no loops, lists or user-function calls). It needs `libEGL.so.1` and `libGLESv2.so.2` (Mesa or the NVIDIA driver; both are on a normal Ubuntu desktop). The GPU computes in 32-bit floats, the CPU path in 64-bit, so results agree to about 6 digits and a boundary can land a pixel differently. If anything fails (no libraries, no context, a driver that rejects a shader) that job silently uses the CPU and one note is printed to the terminal. Lines, text and the final picture are still drawn by the CPU.
 - **Styling.** Every drawing function takes a style after its data: `plot f, color, width, opacity;` `points(list, color, size, opacity)`, `line(x0,y0,x1,y1, color, width, opacity)`, `parametric(fx, fy, t0, t1, color, width, opacity)`, `implicit(f, color, width, opacity)`. A colour is a name (`"red"`, `"royalblue"`, `"gray"`, ... ), `"#f80"`, `"#ff8800"`, `"#ff880080"` (with alpha), or `rgb(255, 136, 0)`, `rgba(255, 136, 0, 0.5)`, `hsl(30, 1, 0.5)` (hue 0..360, saturation and lightness 0..1). Instead of positional values you can pass a map: `plot sin(x), {color: "red", width: 4, alpha: 0.5};`. Width is in pixels (default 2.2), opacity runs from 0 (invisible) to 1.
 - **Inequalities.** A statement that is an inequality in `x` and/or `y` fills the region where it is true: `x < 2;`  `y > x^2, "blue", 0.3;`  `x^2 + y^2 < 9 && y > 0, rgba(0,160,80,0.4);`. After the condition come colour and opacity (0..1, default 1). Chains work: `-1 < x < 1`. Combine conditions with `&&`/`and`, `||`/`or`, `!`/`not`. Fills are painted in the order written, so a later fill covers an earlier one and a translucent fill blends with what is underneath. `plot y < x^2;` and `region(|x, y| x < 2, "red", 0.3);` are the same thing. (A compiled condition is evaluated for every pixel; one that needs loops or lists is sampled in 4x4 blocks.)
 - **Background and grid.** `background("black")` (grid, axes and default colours adapt to dark backgrounds). `grid(true | false)`, `grid("polar")` (rings and 15 degree rays), `grid("log")` (both axes logarithmic: decade and minor lines, powers of ten labelled), `grid("logx")`, `grid("logy")`, `grid("cartesian")`, `grid("none")`. On log axes the view must be positive and pan/zoom work in log space. `ticks(false)` hides all tick labels, `ticks("x", false)` or `ticks("y", false)` just one axis, `axes(false)` hides the axis lines and labels.
@@ -110,9 +111,9 @@ Not in the editor yet: undo/redo, find, a prompt for unsaved changes.
 
 ## Roadmap
 
-1. GPU path: Vulkan/OpenGL context without external crates is a large job; feed `Program::to_wgsl` into a shader and fall back to the CPU path when no GPU is present.
+1. More on the GPU: curves (`plot`), parametric curves and the line rasteriser still run on the CPU; GPU timings on real hardware.
 2. Native Wayland backend; editor clipboard (X11 selections) and undo.
-3. Tables, regression, undo/redo in the editor, non-ASCII text, a GPU path.
+3. Tables, regression, undo/redo in the editor, non-ASCII text.
 
 ## Testing the window
 

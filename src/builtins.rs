@@ -12,7 +12,7 @@ const OTHERS: &[&str] = &[
     "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
     "remove_file", "input", "time", "random", "exit", "type", "assert", "min", "max", "log", "plot",
-    "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
+    "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
     "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
 
@@ -844,6 +844,19 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
         "hsl" => {
             arity(&a, 3, 3, name)?;
             Ok(Value::str(hsl_to_color(num(&a, 0, name)?, num(&a, 1, name)?, num(&a, 2, name)?).hex()))
+        }
+        "gpu" => {
+            arity(&a, 1, 1, name)?;
+            it.scene.gpu = Some(a[0].truthy());
+            Ok(Nil)
+        }
+        "gpu_info" => {
+            arity(&a, 0, 0, name)?;
+            let on = it.scene.gpu.unwrap_or_else(crate::gpu::global);
+            if !on {
+                return Ok(Value::str("off (use gpu(true), --gpu or GRAPHLANG_GPU=1 to enable)"));
+            }
+            Ok(Value::str(format!("on: {}", crate::gpu::info())))
         }
         "background" => {
             arity(&a, 1, 1, name)?;

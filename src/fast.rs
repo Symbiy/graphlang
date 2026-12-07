@@ -188,6 +188,66 @@ impl Program {
     }
 }
 
+impl Program {
+    /// Transpile to a GLSL ES 3.00 float expression. Needs the helper `gpow` (see `gpu.rs`),
+    /// because GLSL's `pow` is undefined for negative bases (`x^2` must work for x < 0).
+    pub fn to_glsl(&self, var_names: &[&str]) -> Option<String> {
+        let mut st: Vec<String> = Vec::new();
+        for op in &self.ops {
+            match *op {
+                Op::Const(v) => {
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    st.push(format!("({:?})", v as f32));
+                }
+                Op::Var(i) => st.push(var_names.get(i)?.to_string()),
+                Op::Neg => {
+                    let a = st.pop()?;
+                    st.push(format!("(-({a}))"));
+                }
+                Op::Not => {
+                    let a = st.pop()?;
+                    st.push(format!("(({a}) == 0.0 ? 1.0 : 0.0)"));
+                }
+                Op::F1(i) => {
+                    let a = st.pop()?;
+                    st.push(F1S[i].2?.replace("{0}", &a));
+                }
+                Op::F2(i) => {
+                    let b = st.pop()?;
+                    let a = st.pop()?;
+                    let t = F2S[i].2?.replace("atan2(", "atan(").replace("vec2<f32>(", "vec2(").replace("pow(", "gpow(");
+                    st.push(t.replace("{0}", &a).replace("{1}", &b));
+                }
+                Op::Bin(bop) => {
+                    let b = st.pop()?;
+                    let a = st.pop()?;
+                    let cmp = |o: &str| format!("(({a}) {o} ({b}) ? 1.0 : 0.0)");
+                    let s = match bop {
+                        BinOp::Add => format!("({a} + {b})"),
+                        BinOp::Sub => format!("({a} - {b})"),
+                        BinOp::Mul => format!("({a} * {b})"),
+                        BinOp::Div => format!("({a} / {b})"),
+                        BinOp::Mod => format!("({a} - {b} * floor({a} / {b}))"),
+                        BinOp::Pow => format!("gpow({a}, {b})"),
+                        BinOp::Eq => cmp("=="),
+                        BinOp::Ne => cmp("!="),
+                        BinOp::Lt => cmp("<"),
+                        BinOp::Le => cmp("<="),
+                        BinOp::Gt => cmp(">"),
+                        BinOp::Ge => cmp(">="),
+                        BinOp::And => format!("((({a}) != 0.0 && ({b}) != 0.0) ? 1.0 : 0.0)"),
+                        BinOp::Or => format!("((({a}) != 0.0 || ({b}) != 0.0) ? 1.0 : 0.0)"),
+                    };
+                    st.push(s);
+                }
+            }
+        }
+        if st.len() == 1 { st.pop() } else { None }
+    }
+}
+
 pub enum Lookup {
     Num(f64),
     Other,

@@ -46,6 +46,9 @@ fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_s
 
 fn real_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // GPU evaluation is opt-in: --gpu / GRAPHLANG_GPU=1 here, or gpu(true) in the program
+    let env_on = matches!(std::env::var("GRAPHLANG_GPU").as_deref(), Ok("1" | "true" | "on" | "yes"));
+    graphlang::gpu::set_global((env_on || args.iter().any(|a| a == "--gpu")) && !args.iter().any(|a| a == "--no-gpu"));
 
     // App mode: this executable carries its own program.
     if let Some(bundle) = pack::embedded() {

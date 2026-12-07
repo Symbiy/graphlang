@@ -188,12 +188,14 @@ pub struct Scene {
     pub show_yticks: bool,
     pub show_axes: bool,
     pub background: Color,
+    /// `gpu(true/false)` from the program; `None` follows `--gpu` / GRAPHLANG_GPU.
+    pub gpu: Option<bool>,
     /// When true the window cannot pan/zoom: the view stays exactly as the program set it.
     pub lock_view: bool,
 }
 
 impl Default for Scene {
     fn default() -> Self {
-        Scene { items: Vec::new(), view: None, title: String::new(), width: 900, height: 600, grid: GridKind::Cartesian, xlog: false, ylog: false, show_xticks: true, show_yticks: true, show_axes: true, background: Color(255, 255, 255), lock_view: false }
+        Scene { items: Vec::new(), view: None, title: String::new(), width: 900, height: 600, grid: GridKind::Cartesian, xlog: false, ylog: false, show_xticks: true, show_yticks: true, show_axes: true, background: Color(255, 255, 255), gpu: None, lock_view: false }
     }
 }
