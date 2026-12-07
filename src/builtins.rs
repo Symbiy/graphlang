@@ -11,7 +11,7 @@ const OTHERS: &[&str] = &[
     "sort", "reverse", "slice", "contains", "join", "zip", "linspace", "concat", "fill", "keys",
     "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
-    "remove_file", "input", "time", "random", "exit", "type", "assert", "min", "max", "log", "plot",
+    "remove_file", "input", "time", "random", "randint", "normal", "seed", "exit", "type", "assert", "min", "max", "log", "plot",
     "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
     "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
@@ -37,6 +37,16 @@ pub fn range_params(a: &[f64]) -> Res<(f64, f64, f64)> {
         return Err("range step must be non-zero".into());
     }
     Ok((s, if st > 0.0 { e } else { e }, st))
+}
+
+/// Next uniform number in [0, 1) from the interpreter's xorshift generator.
+fn next_unit(it: &mut Interp) -> f64 {
+    let mut x = it.rng;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    it.rng = x;
+    (x >> 11) as f64 / (1u64 << 53) as f64
 }
 
 fn arity(a: &[Value], min: usize, max: usize, name: &str) -> Res<()> {
@@ -754,12 +764,40 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0))),
         "random" => {
-            let mut x = it.rng;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            it.rng = x;
-            Ok(Num((x >> 11) as f64 / (1u64 << 53) as f64))
+            arity(&a, 0, 2, name)?;
+            let u = next_unit(it);
+            Ok(Num(match a.len() {
+                0 => u,
+                1 => u * num(&a, 0, name)?,
+                _ => {
+                    let (lo, hi) = (num(&a, 0, name)?, num(&a, 1, name)?);
+                    lo + u * (hi - lo)
+                }
+            }))
+        }
+        "randint" => {
+            arity(&a, 1, 2, name)?;
+            let (lo, hi) = if a.len() == 1 { (0.0, num(&a, 0, name)?) } else { (num(&a, 0, name)?, num(&a, 1, name)?) };
+            let (lo, hi) = (lo.ceil(), hi.floor());
+            if hi < lo {
+                return Err("randint: empty range".into());
+            }
+            Ok(Num((lo + (next_unit(it) * (hi - lo + 1.0)).floor()).min(hi)))
+        }
+        "normal" => {
+            arity(&a, 0, 2, name)?;
+            let (mu, sigma) = (if a.is_empty() { 0.0 } else { num(&a, 0, name)? }, if a.len() < 2 { 1.0 } else { num(&a, 1, name)? });
+            let (u1, u2) = (1.0 - next_unit(it), next_unit(it));
+            Ok(Num(mu + sigma * (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()))
+        }
+        "seed" => {
+            arity(&a, 1, 1, name)?;
+            // splitmix64 scramble so small seeds (1, 2, 3...) give unrelated sequences
+            let mut z = (num(&a, 0, name)? as i64 as u64).wrapping_add(0x9E3779B97F4A7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            it.rng = (z ^ (z >> 31)) | 1;
+            Ok(Nil)
         }
         "exit" if it.capture.is_some() => Err("exit() is ignored while running inside the editor".into()),
         "exit" => std::process::exit(if a.is_empty() { 0 } else { num(&a, 0, name)? as i32 }),

@@ -1,0 +1,17 @@
+` Many random walkers; random(), normal() and seed() make runs repeatable. `
+seed(1);
+let n = 200;
+let xs = fill(n, 0);
+let ys = fill(n, 0);
+fn step(dt) {
+  let pts = [];
+  for i in range(n) {
+    xs[i] += normal(0, 0.15);
+    ys[i] += normal(0, 0.15);
+    push(pts, [xs[i], ys[i]]);
+  }
+  points(pts, rgba(30, 90, 200, 0.5), 1.5);
+  hud(10, 10, "walkers: " + str(n) + "   t = " + format("{.1}", sim_time()), 16);
+}
+view(-12, 12, -8, 8);
+ticker(step, 30);

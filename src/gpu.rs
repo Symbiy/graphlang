@@ -12,7 +12,8 @@
 //! digits. Anything that fails (no libraries, no context, a shader the driver rejects) falls back
 //! to the CPU path for that job; nothing about the program changes.
 use crate::fast::Program;
-use crate::render::Map;
+use crate::render::{Canvas, Map, Plan, Prim};
+use crate::scene::Anchor;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -68,6 +69,7 @@ gl_fns! {
     delete_program: "glDeleteProgram" => fn(u32),
     get_uniform_location: "glGetUniformLocation" => fn(u32, *const c_char) -> i32,
     uniform2f: "glUniform2f" => fn(i32, f32, f32),
+    uniform1f_mode: "glUniform1f" => fn(i32, f32),
     gen_framebuffers: "glGenFramebuffers" => fn(i32, *mut u32),
     bind_framebuffer: "glBindFramebuffer" => fn(u32, u32),
     gen_textures: "glGenTextures" => fn(i32, *mut u32),
@@ -85,6 +87,22 @@ gl_fns! {
     get_string: "glGetString" => fn(u32) -> *const u8,
     get_integerv: "glGetIntegerv" => fn(u32, *mut i32),
     finish: "glFinish" => fn(),
+    gen_buffers: "glGenBuffers" => fn(i32, *mut u32),
+    bind_buffer: "glBindBuffer" => fn(u32, u32),
+    buffer_data: "glBufferData" => fn(u32, isize, *const c_void, u32),
+    enable_vertex_attrib_array: "glEnableVertexAttribArray" => fn(u32),
+    disable_vertex_attrib_array: "glDisableVertexAttribArray" => fn(u32),
+    vertex_attrib_pointer: "glVertexAttribPointer" => fn(u32, i32, u32, u8, i32, *const c_void),
+    enable: "glEnable" => fn(u32),
+    disable: "glDisable" => fn(u32),
+    blend_func: "glBlendFunc" => fn(u32, u32),
+    blend_equation: "glBlendEquation" => fn(u32),
+    clear_color: "glClearColor" => fn(f32, f32, f32, f32),
+    clear: "glClear" => fn(u32),
+    uniform1i: "glUniform1i" => fn(i32, i32),
+    uniform4f: "glUniform4f" => fn(i32, f32, f32, f32, f32),
+    active_texture: "glActiveTexture" => fn(u32),
+    pixel_storei: "glPixelStorei" => fn(u32, i32),
 }
 
 const FRAGMENT_HEAD: &str = "#version 300 es
@@ -116,7 +134,7 @@ void main() {
     vec2 p = u_off + floor(gl_FragCoord.xy) * u_step;
     float tx = u_xr.x + p.x / u_size.x * (u_xr.y - u_xr.x);
     float ty = u_yr.y - p.y / u_size.y * (u_yr.y - u_yr.x);
-    float x = u_log.x > 0.5 ? exp(tx) : tx;
+    float x = u_log.x < -0.5 ? p.x : (u_log.x > 0.5 ? exp(tx) : tx);
     float y = u_log.y > 0.5 ? exp(ty) : ty;
     float r = ";
 const FRAGMENT_TAIL: &str = ";
@@ -141,6 +159,7 @@ struct Gpu {
     /// expression -> linked program (None = the driver rejected it)
     programs: HashMap<String, Option<u32>>,
     jobs: usize,
+    paint: Option<PaintRes>,
 }
 
 impl Gpu {
@@ -227,7 +246,7 @@ impl Gpu {
             let (mut fbo, mut tex) = (0, 0);
             (gl.gen_framebuffers)(1, &mut fbo);
             (gl.gen_textures)(1, &mut tex);
-            return Ok(Gpu { gl, renderer, max_size: max.max(0) as usize, vao, fbo, tex, tex_size: (0, 0), programs: HashMap::new(), jobs: 0 });
+            return Ok(Gpu { gl, renderer, max_size: max.max(0) as usize, vao, fbo, tex, tex_size: (0, 0), programs: HashMap::new(), jobs: 0, paint: None });
         }
         Err(last_err)
     }
@@ -250,6 +269,28 @@ impl Gpu {
         Ok(sh)
     }
 
+    unsafe fn link(&self, vs_src: &str, fs_src: &str) -> Result<u32, String> {
+        let vs = self.compile(0x8B31, vs_src)?;
+        let fs = self.compile(0x8B30, fs_src)?;
+        let gl = &self.gl;
+        let prog = (gl.create_program)();
+        (gl.attach_shader)(prog, vs);
+        (gl.attach_shader)(prog, fs);
+        (gl.link_program)(prog);
+        (gl.delete_shader)(vs);
+        (gl.delete_shader)(fs);
+        let mut ok = 0;
+        (gl.get_programiv)(prog, 0x8B82, &mut ok);
+        if ok == 0 {
+            let mut buf = vec![0u8; 2048];
+            let mut len = 0;
+            (gl.get_program_info_log)(prog, buf.len() as i32, &mut len, buf.as_mut_ptr() as *mut c_char);
+            (gl.delete_program)(prog);
+            return Err(String::from_utf8_lossy(&buf[..len.max(0) as usize]).into_owned());
+        }
+        Ok(prog)
+    }
+
     unsafe fn program_for(&mut self, expr: &str) -> Result<Option<u32>, String> {
         if let Some(p) = self.programs.get(expr) {
             return Ok(*p);
@@ -261,27 +302,7 @@ impl Gpu {
             self.programs.clear();
         }
         let frag = format!("{FRAGMENT_HEAD}{expr}{FRAGMENT_TAIL}");
-        let built = (|| -> Result<u32, String> {
-            let vs = self.compile(0x8B31, VERTEX)?;
-            let fs = self.compile(0x8B30, &frag)?;
-            let gl = &self.gl;
-            let prog = (gl.create_program)();
-            (gl.attach_shader)(prog, vs);
-            (gl.attach_shader)(prog, fs);
-            (gl.link_program)(prog);
-            (gl.delete_shader)(vs);
-            (gl.delete_shader)(fs);
-            let mut ok = 0;
-            (gl.get_programiv)(prog, 0x8B82, &mut ok);
-            if ok == 0 {
-                let mut buf = vec![0u8; 2048];
-                let mut len = 0;
-                (gl.get_program_info_log)(prog, buf.len() as i32, &mut len, buf.as_mut_ptr() as *mut c_char);
-                (gl.delete_program)(prog);
-                return Err(String::from_utf8_lossy(&buf[..len.max(0) as usize]).into_owned());
-            }
-            Ok(prog)
-        })();
+        let built = self.link(VERTEX, &frag);
         match built {
             Ok(p) => {
                 self.programs.insert(expr.to_string(), Some(p));
@@ -295,7 +316,7 @@ impl Gpu {
         }
     }
 
-    unsafe fn eval(&mut self, expr: &str, map: &Map, w: usize, h: usize, off: (f64, f64), step: (f64, f64)) -> Result<Option<Vec<f32>>, String> {
+    unsafe fn eval(&mut self, expr: &str, map: &Map, w: usize, h: usize, off: (f64, f64), step: (f64, f64), linear: bool) -> Result<Option<Vec<f32>>, String> {
         if w == 0 || h == 0 || w > self.max_size || h > self.max_size {
             return Ok(None);
         }
@@ -329,13 +350,386 @@ impl Gpu {
         set("u_size", map.w, map.h);
         set("u_xr", xr.0, xr.1);
         set("u_yr", yr.0, yr.1);
-        set("u_log", map.xlog as u8 as f64, map.ylog as u8 as f64);
+        set("u_log", if linear { -1.0 } else { map.xlog as u8 as f64 }, map.ylog as u8 as f64);
         (gl.draw_arrays)(0x0004, 0, 3);
         let mut px = vec![0f32; w * h * 4];
         (gl.read_pixels)(0, 0, w as i32, h as i32, 0x1908, 0x1406, px.as_mut_ptr() as *mut c_void);
         (gl.finish)();
         self.jobs += 1;
         Ok(Some(px.chunks_exact(4).map(|c| c[0]).collect()))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rasteriser: the same pictures as `render::paint`, drawn by the GPU
+// ---------------------------------------------------------------------------------------------
+
+const STROKE_VS: &str = "#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_a;
+layout(location = 2) in vec2 a_b;
+layout(location = 3) in float a_w;
+uniform vec2 u_res;
+out vec2 v_p;
+flat out vec2 v_a;
+flat out vec2 v_b;
+flat out float v_w;
+void main() {
+    v_p = a_pos; v_a = a_a; v_b = a_b; v_w = a_w;
+    gl_Position = vec4(a_pos.x / u_res.x * 2.0 - 1.0, 1.0 - a_pos.y / u_res.y * 2.0, 0.0, 1.0);
+}
+";
+// coverage of a pixel by the capsule a-b: exactly the CPU rasteriser's formula
+const STROKE_FS: &str = "#version 300 es
+precision highp float;
+in vec2 v_p;
+flat in vec2 v_a;
+flat in vec2 v_b;
+flat in float v_w;
+uniform vec4 u_color;
+uniform float u_mode;
+out vec4 o;
+void main() {
+    vec2 pa = v_p - v_a;
+    vec2 ba = v_b - v_a;
+    float len2 = dot(ba, ba);
+    float t = len2 == 0.0 ? 0.0 : clamp(dot(pa, ba) / len2, 0.0, 1.0);
+    float d = length(pa - t * ba);
+    float cov = clamp(v_w * 0.5 + 0.5 - d, 0.0, 1.0);
+    if (u_mode < 0.5) { o = vec4(u_color.rgb, cov * u_color.a); } else { o = vec4(cov, 0.0, 0.0, 1.0); }
+}
+";
+const COMPOSITE_FS: &str = "#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec4 u_color;
+out vec4 o;
+void main() {
+    float c = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0).r;
+    o = vec4(u_color.rgb, c * u_color.a);
+}
+";
+const FILL_FS: &str = "#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec4 u_color;
+uniform vec2 u_res;
+out vec4 o;
+void main() {
+    float m = texelFetch(u_tex, ivec2(int(gl_FragCoord.x), int(u_res.y) - 1 - int(gl_FragCoord.y)), 0).r;
+    o = vec4(u_color.rgb, (m > 0.0 ? 1.0 : 0.0) * u_color.a);   // mask bytes are 0/1, not 0/255
+}
+";
+const TEXT_VS: &str = "#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_g;
+layout(location = 2) in float a_idx;
+uniform vec2 u_res;
+out vec2 v_g;
+flat out float v_idx;
+void main() {
+    v_g = a_g; v_idx = a_idx;
+    gl_Position = vec4(a_pos.x / u_res.x * 2.0 - 1.0, 1.0 - a_pos.y / u_res.y * 2.0, 0.0, 1.0);
+}
+";
+const TEXT_FS: &str = "#version 300 es
+precision highp float;
+in vec2 v_g;
+flat in float v_idx;
+uniform sampler2D u_tex;
+uniform vec4 u_color;
+out vec4 o;
+void main() {
+    if (v_g.x >= 7.0 || v_g.y >= 14.0 || v_g.x < 0.0 || v_g.y < 0.0) { discard; }
+    float c = texelFetch(u_tex, ivec2(int(v_idx) * 7 + int(v_g.x), int(v_g.y)), 0).r;
+    o = vec4(u_color.rgb, c * u_color.a);
+}
+";
+
+struct PaintRes {
+    stroke: u32,
+    composite: u32,
+    fill: u32,
+    text: u32,
+    vbo: u32,
+    fbo: u32,
+    tex: u32,
+    cov_fbo: u32,
+    cov_tex: u32,
+    mask_tex: u32,
+    atlas_tex: u32,
+    size: (usize, usize),
+}
+
+impl Gpu {
+    unsafe fn new_texture(&self, internal: u32, w: usize, h: usize, format: u32, ty: u32, data: *const c_void) -> u32 {
+        let gl = &self.gl;
+        let mut t = 0;
+        (gl.gen_textures)(1, &mut t);
+        (gl.bind_texture)(0x0DE1, t);
+        (gl.tex_image_2d)(0x0DE1, 0, internal as i32, w as i32, h as i32, 0, format, ty, data);
+        (gl.tex_parameteri)(0x0DE1, 0x2801, 0x2600);
+        (gl.tex_parameteri)(0x0DE1, 0x2800, 0x2600);
+        (gl.tex_parameteri)(0x0DE1, 0x2802, 0x812F);
+        (gl.tex_parameteri)(0x0DE1, 0x2803, 0x812F);
+        t
+    }
+
+    unsafe fn attach(&self, fbo: u32, tex: u32) -> Result<(), String> {
+        let gl = &self.gl;
+        (gl.bind_framebuffer)(0x8D40, fbo);
+        (gl.framebuffer_texture_2d)(0x8D40, 0x8CE0, 0x0DE1, tex, 0);
+        if (gl.check_framebuffer_status)(0x8D40) != 0x8CD5 {
+            return Err("incomplete framebuffer".into());
+        }
+        Ok(())
+    }
+
+    unsafe fn paint_res(&mut self, w: usize, h: usize) -> Result<(), String> {
+        if self.paint.is_none() {
+            let stroke = self.link(STROKE_VS, STROKE_FS)?;
+            let composite = self.link(VERTEX, COMPOSITE_FS)?;
+            let fill = self.link(VERTEX, FILL_FS)?;
+            let text = self.link(TEXT_VS, TEXT_FS)?;
+            let gl = &self.gl;
+            let (mut vbo, mut fbo, mut cov_fbo) = (0, 0, 0);
+            (gl.gen_buffers)(1, &mut vbo);
+            (gl.gen_framebuffers)(1, &mut fbo);
+            (gl.gen_framebuffers)(1, &mut cov_fbo);
+            (gl.pixel_storei)(0x0CF5, 1);
+            // glyph atlas: 95 glyphs of 7x14, one byte per texel
+            use crate::font::{FONT, FONT_H, FONT_W};
+            let aw = 95 * FONT_W;
+            let mut atlas = vec![0u8; aw * FONT_H];
+            for (g, rows) in FONT.iter().enumerate() {
+                for (ry, bits) in rows.iter().enumerate().take(FONT_H) {
+                    for rx in 0..FONT_W {
+                        if bits >> (FONT_W - 1 - rx) & 1 == 1 {
+                            atlas[ry * aw + g * FONT_W + rx] = 255;
+                        }
+                    }
+                }
+            }
+            let atlas_tex = self.new_texture(0x8229, aw, FONT_H, 0x1903, 0x1401, atlas.as_ptr() as *const c_void);
+            self.paint = Some(PaintRes { stroke, composite, fill, text, vbo, fbo, tex: 0, cov_fbo, cov_tex: 0, mask_tex: 0, atlas_tex, size: (0, 0) });
+        }
+        if self.paint.as_ref().unwrap().size != (w, h) {
+            let (old_tex, old_cov, old_mask) = {
+                let p = self.paint.as_ref().unwrap();
+                (p.tex, p.cov_tex, p.mask_tex)
+            };
+            for t in [old_tex, old_cov, old_mask] {
+                if t != 0 {
+                    (self.gl.delete_textures)(1, &t);
+                }
+            }
+            let tex = self.new_texture(0x8058, w, h, 0x1908, 0x1401, std::ptr::null());
+            let cov_tex = self.new_texture(0x8058, w, h, 0x1908, 0x1401, std::ptr::null());
+            let mask_tex = self.new_texture(0x8229, w, h, 0x1903, 0x1401, std::ptr::null());
+            let (fbo, cov_fbo) = {
+                let p = self.paint.as_ref().unwrap();
+                (p.fbo, p.cov_fbo)
+            };
+            self.attach(fbo, tex)?;
+            self.attach(cov_fbo, cov_tex)?;
+            let p = self.paint.as_mut().unwrap();
+            p.tex = tex;
+            p.cov_tex = cov_tex;
+            p.mask_tex = mask_tex;
+            p.size = (w, h);
+        }
+        Ok(())
+    }
+
+    unsafe fn uni(&self, prog: u32, name: &str) -> i32 {
+        let c = CString::new(name).unwrap();
+        (self.gl.get_uniform_location)(prog, c.as_ptr())
+    }
+
+    /// Upload `verts` (floats, `stride` per vertex) and draw them as triangles.
+    unsafe fn draw_tris(&self, verts: &[f32], layout: &[(u32, i32)], stride: usize) {
+        let gl = &self.gl;
+        let pr = self.paint.as_ref().unwrap();
+        (gl.bind_vertex_array)(self.vao);
+        (gl.bind_buffer)(0x8892, pr.vbo);
+        let mut off = 0usize;
+        for k in 0..4u32 {
+            (gl.disable_vertex_attrib_array)(k);
+        }
+        for (loc, n) in layout {
+            (gl.enable_vertex_attrib_array)(*loc);
+            (gl.vertex_attrib_pointer)(*loc, *n, 0x1406, 0, (stride * 4) as i32, (off * 4) as *const c_void);
+            off += *n as usize;
+        }
+        // chunks keep single uploads modest
+        let per_chunk = (stride * 6 * 100_000).max(stride * 6);
+        for chunk in verts.chunks(per_chunk) {
+            (gl.buffer_data)(0x8892, (chunk.len() * 4) as isize, chunk.as_ptr() as *const c_void, 0x88E8);
+            (gl.draw_arrays)(0x0004, 0, (chunk.len() / stride) as i32);
+        }
+    }
+
+    unsafe fn draw_fullscreen(&self) {
+        (self.gl.bind_vertex_array)(self.vao);
+        (self.gl.draw_arrays)(0x0004, 0, 3);
+    }
+
+    unsafe fn set_color(&self, prog: u32, c: crate::scene::Color, a: f64) {
+        (self.gl.uniform4f)(self.uni(prog, "u_color"), c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0, a as f32);
+    }
+
+    unsafe fn paint(&mut self, plan: &Plan) -> Result<Option<Canvas>, String> {
+        let (w, h) = (plan.w, plan.h);
+        if w == 0 || h == 0 || w > self.max_size || h > self.max_size {
+            return Ok(None);
+        }
+        self.paint_res(w, h)?;
+        let (stroke, composite, fill, text, fbo, cov_fbo, cov_tex, mask_tex, atlas_tex) = {
+            let p = self.paint.as_ref().unwrap();
+            (p.stroke, p.composite, p.fill, p.text, p.fbo, p.cov_fbo, p.cov_tex, p.mask_tex, p.atlas_tex)
+        };
+        let (wf, hf) = (w as f32, h as f32);
+        let gl = &self.gl;
+        (gl.viewport)(0, 0, w as i32, h as i32);
+        (gl.bind_framebuffer)(0x8D40, fbo);
+        (gl.disable)(0x0BE2);
+        (gl.clear_color)(plan.bg.0 as f32 / 255.0, plan.bg.1 as f32 / 255.0, plan.bg.2 as f32 / 255.0, 1.0);
+        (gl.clear)(0x4000);
+        (gl.enable)(0x0BE2);
+        (gl.blend_func)(0x0302, 0x0303);
+        (gl.blend_equation)(0x8006);
+
+        // segments -> two triangles each (bounding quad); the fragment shader does the shape
+        let quads = |segs: &mut dyn Iterator<Item = ((f64, f64), (f64, f64))>, width: f64| -> Vec<f32> {
+            let mut v: Vec<f32> = Vec::new();
+            let hw = width / 2.0 + 0.5;
+            for (a, b) in segs {
+                if !(a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite()) {
+                    continue;
+                }
+                let c = |t: f64| t.clamp(-1e6, 1e6);
+                let (a, b) = ((c(a.0), c(a.1)), (c(b.0), c(b.1)));
+                let (x0, x1) = (a.0.min(b.0) - hw, a.0.max(b.0) + hw);
+                let (y0, y1) = (a.1.min(b.1) - hw, a.1.max(b.1) + hw);
+                if x1 < 0.0 || x0 > w as f64 || y1 < 0.0 || y0 > h as f64 {
+                    continue;
+                }
+                let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)];
+                for (px, py) in corners {
+                    v.extend_from_slice(&[px as f32, py as f32, a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32, width as f32]);
+                }
+            }
+            v
+        };
+        let stroke_layout = [(0, 2), (1, 2), (2, 2), (3, 1)];
+
+        for prim in &plan.prims {
+            match prim {
+                Prim::Line { .. } | Prim::Segs { .. } | Prim::Dots { .. } => {
+                    let (verts, color, alpha, width, translucent) = match prim {
+                        Prim::Line { pts, color, width, alpha } => (quads(&mut pts.windows(2).map(|p| (p[0], p[1])), *width), *color, *alpha, *width, *alpha < 0.999),
+                        Prim::Segs { segs, color, width, alpha } => (quads(&mut segs.iter().map(|s| (s[0], s[1])), *width), *color, *alpha, *width, *alpha < 0.999),
+                        Prim::Dots { pts, color, r, alpha } => (quads(&mut pts.iter().map(|p| (*p, *p)), r * 2.0), *color, *alpha, r * 2.0, false),
+                        _ => unreachable!(),
+                    };
+                    let _ = width;
+                    if verts.is_empty() {
+                        continue;
+                    }
+                    (gl.use_program)(stroke);
+                    (gl.uniform2f)(self.uni(stroke, "u_res"), wf, hf);
+                    if translucent {
+                        // one shape: take the MAX coverage of overlapping segments, then blend once
+                        (gl.bind_framebuffer)(0x8D40, cov_fbo);
+                        (gl.disable)(0x0BE2);
+                        (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                        (gl.clear)(0x4000);
+                        (gl.enable)(0x0BE2);
+                        (gl.blend_equation)(0x8008);
+                        (gl.blend_func)(1, 1);
+                        (gl.uniform1f_mode)(self.uni(stroke, "u_mode"), 1.0);
+                        self.draw_tris(&verts, &stroke_layout, 7);
+                        (gl.blend_equation)(0x8006);
+                        (gl.blend_func)(0x0302, 0x0303);
+                        (gl.bind_framebuffer)(0x8D40, fbo);
+                        (gl.use_program)(composite);
+                        (gl.active_texture)(0x84C0);
+                        (gl.bind_texture)(0x0DE1, cov_tex);
+                        (gl.uniform1i)(self.uni(composite, "u_tex"), 0);
+                        self.set_color(composite, color, alpha);
+                        self.draw_fullscreen();
+                    } else {
+                        (gl.uniform1f_mode)(self.uni(stroke, "u_mode"), 0.0);
+                        self.set_color(stroke, color, alpha);
+                        self.draw_tris(&verts, &stroke_layout, 7);
+                    }
+                }
+                Prim::Fill { mask, color, alpha } => {
+                    (gl.active_texture)(0x84C0);
+                    (gl.bind_texture)(0x0DE1, mask_tex);
+                    (gl.tex_image_2d)(0x0DE1, 0, 0x8229, w as i32, h as i32, 0, 0x1903, 0x1401, mask.as_ptr() as *const c_void);
+                    (gl.use_program)(fill);
+                    (gl.uniform1i)(self.uni(fill, "u_tex"), 0);
+                    (gl.uniform2f)(self.uni(fill, "u_res"), wf, hf);
+                    self.set_color(fill, *color, *alpha);
+                    self.draw_fullscreen();
+                }
+                Prim::Text { x, y, s, size, color, alpha, anchor } => {
+                    use crate::font::{FONT_H, FONT_W};
+                    let scale = (size / FONT_H as f64).max(0.05);
+                    let cw = FONT_W as f64 * scale;
+                    let total = cw * s.chars().count() as f64;
+                    let x0 = match anchor {
+                        Anchor::Left => *x,
+                        Anchor::Center => x - total / 2.0,
+                        Anchor::Right => x - total,
+                    };
+                    let y0 = y - FONT_H as f64 * scale / 2.0;
+                    let ph = (FONT_H as f64 * scale).ceil();
+                    let pw = cw.ceil();
+                    let mut v: Vec<f32> = Vec::new();
+                    for (k, ch) in s.chars().enumerate() {
+                        let code = ch as usize;
+                        if !(33..=126).contains(&code) {
+                            continue;
+                        }
+                        let gx = (x0 + k as f64 * cw).round();
+                        let gy = y0.round();
+                        let (gw, gh) = (pw / scale, ph / scale);
+                        let idx = (code - 32) as f32;
+                        let cs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+                        for (u, vv) in cs {
+                            v.extend_from_slice(&[(gx + u * pw) as f32, (gy + vv * ph) as f32, (u * gw) as f32, (vv * gh) as f32, idx]);
+                        }
+                    }
+                    if v.is_empty() {
+                        continue;
+                    }
+                    (gl.use_program)(text);
+                    (gl.uniform2f)(self.uni(text, "u_res"), wf, hf);
+                    (gl.active_texture)(0x84C0);
+                    (gl.bind_texture)(0x0DE1, atlas_tex);
+                    (gl.uniform1i)(self.uni(text, "u_tex"), 0);
+                    self.set_color(text, *color, *alpha);
+                    self.draw_tris(&v, &[(0, 2), (1, 2), (2, 1)], 5);
+                }
+            }
+        }
+        // read back, flipping rows (GL's first row is the bottom one)
+        (gl.bind_framebuffer)(0x8D40, fbo);
+        let mut px = vec![0u8; w * h * 4];
+        (gl.read_pixels)(0, 0, w as i32, h as i32, 0x1908, 0x1401, px.as_mut_ptr() as *mut c_void);
+        (gl.finish)();
+        let mut cv = Canvas::new(w, h);
+        for r in 0..h {
+            let src = &px[(h - 1 - r) * w * 4..(h - r) * w * 4];
+            for (c, p) in src.chunks_exact(4).enumerate() {
+                let i = (r * w + c) * 3;
+                cv.px[i..i + 3].copy_from_slice(&p[..3]);
+            }
+        }
+        self.jobs += 1;
+        Ok(Some(cv))
     }
 }
 
@@ -373,10 +767,37 @@ fn with_gpu<R>(f: impl FnOnce(&mut Gpu) -> R) -> Option<R> {
 /// cannot do it (the caller then uses the CPU).
 pub fn eval_grid(prog: &Program, map: &Map, w: usize, h: usize, off: (f64, f64), step: (f64, f64)) -> Option<Vec<f32>> {
     let expr = prog.to_glsl(&["x", "y"])?;
-    with_gpu(|g| match unsafe { g.eval(&expr, map, w, h, off, step) } {
+    with_gpu(|g| match unsafe { g.eval(&expr, map, w, h, off, step, false) } {
         Ok(v) => v,
         Err(e) => {
             eprintln!("note: GPU evaluation failed ({e}); using the CPU");
+            None
+        }
+    })
+    .flatten()
+}
+
+/// Evaluate `prog(t)` at `t = t0 + i * dt` for `i in 0..n` (one variable, e.g. a parametric curve).
+pub fn eval_linear(prog: &Program, t0: f64, dt: f64, n: usize) -> Option<Vec<f32>> {
+    let expr = prog.to_glsl(&["x", "y"])?;
+    let map = Map::new(crate::scene::View { xmin: 0.0, xmax: 1.0, ymin: 0.0, ymax: 1.0 }, 1.0, 1.0, false, false);
+    with_gpu(|g| match unsafe { g.eval(&expr, &map, n, 1, (t0, 0.0), (dt, 0.0), true) } {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("note: GPU evaluation failed ({e}); using the CPU");
+            None
+        }
+    })
+    .flatten()
+}
+
+/// Draw a whole layout on the GPU (anti-aliased lines, dots, translucent fills, text) and read the
+/// picture back. `None` means "use the CPU rasteriser".
+pub fn paint(plan: &Plan) -> Option<Canvas> {
+    with_gpu(|g| match unsafe { g.paint(plan) } {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("note: GPU drawing failed ({e}); using the CPU");
             None
         }
     })
@@ -477,5 +898,51 @@ mod tests {
         let diff = cpu.px.iter().zip(gpu.px.iter()).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 40).count();
         assert!(diff < cpu.px.len() / 50, "{diff} of {} bytes differ noticeably", cpu.px.len());
         assert!(jobs() >= 2);
+    }
+
+    /// Whole pictures: lines, translucent lines, dots, fills, text, grids, dark and log scenes.
+    #[test]
+    fn gpu_rasteriser_matches_cpu_rasteriser() {
+        if !available() {
+            return;
+        }
+        let scenes = [
+            "plot sin(x), \"red\", 3; plot x^2/5, \"blue\", 6, 0.4; points([[1,1],[2,3],[-3,-2]], \"green\", 4); line(-4, -4, 4, 3, \"orange\", 2);",
+            "x < 1, \"red\", 0.3; y > x^2 - 3, \"royalblue\", 0.5; text(0, 0, \"Hello GPU\", 28, \"black\", \"center\"); hud(10, 10, \"hud text\", 16);",
+            "background(\"#101820\"); grid(\"polar\"); parametric(|t| 3*cos(3*t), |t| 3*sin(2*t), 0, 2*pi, \"gold\", 4, 0.7); implicit x^2 + y^2 = 9, \"white\";",
+            "grid(\"log\"); view(0.1, 1000, 0.1, 100000); plot x^2, \"red\"; plot 10*x, \"green\", 2, 0.5;",
+        ];
+        for (k, src) in scenes.iter().enumerate() {
+            let mut it = Interp::new();
+            it.run(src).unwrap();
+            let v = it.scene.view.unwrap_or(V);
+            let plan = layout(&mut it, v, 240, 160);
+            let cpu = paint(&plan);
+            let gpu = super::paint(&plan).expect("gpu paint");
+            let diff = cpu.px.iter().zip(gpu.px.iter()).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 24).count();
+            assert!(diff * 100 < cpu.px.len(), "scene {k}: {diff} of {} bytes differ noticeably", cpu.px.len());
+        }
+    }
+
+    #[test]
+    fn gpu_parametric_sampling_matches_the_cpu() {
+        if !available() {
+            return;
+        }
+        let mut it = Interp::new();
+        it.run("parametric(|t| cos(t) * t, |t| sin(t) * t, 0, 10, \"red\");").unwrap();
+        if let Some(crate::scene::Item::Param { fx, t1, .. }) = it.scene.items.first() {
+            if let Callable::Fast(p) = fx {
+                let n = 500;
+                let dt = t1 / (n - 1) as f64;
+                let g = eval_linear(p, 0.0, dt, n).expect("gpu");
+                for i in 0..n {
+                    let c = p.eval(&[dt * i as f64]);
+                    assert!((c - g[i] as f64).abs() < 1e-4 * c.abs().max(1.0), "i={i}: {c} vs {}", g[i]);
+                }
+            } else {
+                panic!("not compiled");
+            }
+        }
     }
 }

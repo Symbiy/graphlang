@@ -8,6 +8,7 @@ USAGE:
   gl run <file.gl> [--svg out.svg] [--png out.png] [--size WxH] [--no-window]
   gl edit [file.gl]                  editor + live graph window (Ctrl+Enter run, Ctrl+S save, Ctrl+Q quit)
   gl build <file.gl> -o <output>     make a standalone executable
+  gl bench <file.gl> [--frames N]    time CPU vs GPU frames
   gl repl                            interactive prompt
   gl --help";
 
@@ -103,6 +104,36 @@ fn real_main() -> Result<(), String> {
             }
             let stem = std::path::Path::new(file).with_extension("");
             finish(&mut it, opt("--svg").map(Into::into), opt("--png").map(Into::into), &stem.to_string_lossy(), !args.iter().any(|a| a == "--no-window"), Some(&make))
+        }
+        Some("bench") => {
+            // gl bench file.gl [--frames N]: time full frames (sample + draw) on the CPU and on the GPU
+            let file = args.get(1).ok_or("usage: gl bench <file.gl> [--frames N]")?;
+            let src = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            let frames: usize = opt("--frames").and_then(|n| n.parse().ok()).unwrap_or(20);
+            let mut it = Interp::new();
+            it.base_dir = std::path::Path::new(file).parent().map(PathBuf::from).unwrap_or_default();
+            it.run(&src)?;
+            let (w, h) = (it.scene.width, it.scene.height);
+            let view = render::default_view(&it.scene);
+            println!("{file}: {} items, {w}x{h}, {frames} frames", it.scene.items.len());
+            println!("GPU: {}", graphlang::gpu::info());
+            let mut cpu_ms = 0.0;
+            for gpu in [false, true] {
+                it.scene.gpu = Some(gpu);
+                let _ = render::draw_canvas(&mut it, view, w, h); // warm-up (shader compile, context)
+                let t = std::time::Instant::now();
+                for _ in 0..frames {
+                    let _ = render::draw_canvas(&mut it, view, w, h);
+                }
+                let ms = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+                println!("{:>4}: {ms:8.2} ms/frame  ({:.0} fps)", if gpu { "GPU" } else { "CPU" }, 1000.0 / ms);
+                if gpu {
+                    println!("speed-up: {:.2}x", cpu_ms / ms);
+                } else {
+                    cpu_ms = ms;
+                }
+            }
+            Ok(())
         }
         Some("build") => {
             let file = args.get(1).ok_or("usage: gl build <file.gl> -o <output>")?;

@@ -1107,4 +1107,28 @@ mod style_tests {
         assert_eq!(get("s"), "101");
         assert_eq!(get("t"), "3");
     }
+
+    #[test]
+    fn random_family() {
+        let mut it = Interp::new();
+        it.run("seed(42); let a = random(); seed(42); let b = random(); seed(7); let c = random();").unwrap();
+        let g = |n: &str| it.globals.get(n).unwrap().display();
+        assert_eq!(g("a"), g("b"), "same seed, same numbers");
+        assert_ne!(g("a"), g("c"));
+        let mut it = Interp::new();
+        it.run("let ok = true; let hits = [0, 0, 0, 0, 0, 0]; let sum = 0; for i in range(6000) { let r = random(10, 20); if r < 10 || r >= 20 { ok = false; } let d = randint(1, 6); hits[d - 1] += 1; sum += normal(5, 2); } let m = sum / 6000;").unwrap();
+        assert_eq!(it.globals.get("ok").unwrap().display(), "true");
+        let hits = it.globals.get("hits").unwrap();
+        if let Value::List(l) = hits {
+            for v in l.borrow().iter() {
+                if let Value::Num(n) = v {
+                    assert!(*n > 800.0 && *n < 1200.0, "each die face about 1000 times, got {n}");
+                }
+            }
+        }
+        if let Value::Num(m) = it.globals.get("m").unwrap() {
+            assert!((m - 5.0).abs() < 0.2, "normal(5, 2) averages near 5, got {m}");
+        }
+        assert!(Interp::new().run("randint(5, 1);").is_err());
+    }
 }

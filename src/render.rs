@@ -183,11 +183,31 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Prim> {
                 }
             }
             Item::Param { fx, fy, t0, t1, style } => {
-                let n = 4000usize;
-                let dt = (t1 - t0) / (n - 1) as f64;
+                let mut n = 4000usize;
                 let t0 = *t0;
-                let px = sample1(it, fx, n, |i| t0 + dt * i as f64);
-                let py = sample1(it, fy, n, |i| t0 + dt * i as f64);
+                // on the GPU the curve is sampled 4x as densely
+                let gpu_xy = match (gpu_on, fx, fy) {
+                    (true, Callable::Fast(a), Callable::Fast(b)) => {
+                        let n2 = 16000usize;
+                        let dt2 = (t1 - t0) / (n2 - 1) as f64;
+                        match (crate::gpu::eval_linear(a, t0, dt2, n2), crate::gpu::eval_linear(b, t0, dt2, n2)) {
+                            (Some(x), Some(y)) => Some((x, y)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let (px, py) = match gpu_xy {
+                    Some((x, y)) => {
+                        n = 16000;
+                        (x.into_iter().map(f64::from).collect::<Vec<f64>>(), y.into_iter().map(f64::from).collect::<Vec<f64>>())
+                    }
+                    None => {
+                        let dt = (t1 - t0) / (n - 1) as f64;
+                        (sample1(it, fx, n, |i| t0 + dt * i as f64), sample1(it, fy, n, |i| t0 + dt * i as f64))
+                    }
+                };
+                let _ = n;
                 let pts = px.iter().zip(py.iter()).map(|(a, b)| (map.px(*a), map.py(*b)));
                 for run in split_runs(pts, jump) {
                     out.push(Prim::Line { pts: run, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
@@ -851,5 +871,11 @@ pub fn render_png(it: &mut Interp) -> Vec<u8> {
 
 /// Rasterise the scene for `view` into a fresh canvas (used by PNG export and the window).
 pub fn draw_canvas(it: &mut Interp, view: View, w: u32, h: u32) -> Canvas {
-    paint(&layout(it, view, w, h))
+    let plan = layout(it, view, w, h);
+    if it.scene.gpu.unwrap_or_else(crate::gpu::global) {
+        if let Some(c) = crate::gpu::paint(&plan) {
+            return c;
+        }
+    }
+    paint(&plan)
 }
