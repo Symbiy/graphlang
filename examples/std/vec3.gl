@@ -1,7 +1,7 @@
 ` vec3.gl - 3D vectors as lists [x,y,z]`
 
 fn add(a,b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
-fn sub(a,b) { return [a[0] - b[0], a[1] - b[1], a[2] + b[2]]; }
+fn sub(a,b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
 
 fn scale(a,k) { return [k*a[0], k*a[1], k*a[2]]; }
 fn dot(a,b)   { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
