@@ -27,7 +27,7 @@ pub struct Editor {
 }
 
 const KEYWORDS: &[&str] = &[
-    "let", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "plot", "true", "false", "nil",
+    "let", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "plot", "import", "true", "false", "nil",
 ];
 
 impl Editor {
@@ -171,6 +171,23 @@ impl Editor {
         }
         self.lines[self.cy].insert(self.cx, c);
         self.cx += 1;
+    }
+
+    /// Insert pasted text at the cursor (replacing any selection). No auto-indent; tabs become 4 spaces.
+    pub fn insert_text(&mut self, text: &str) {
+        self.delete_selection();
+        let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
+        let mut parts = text.split('\n');
+        let first = parts.next().unwrap_or("");
+        let tail = self.lines[self.cy].split_off(self.cx);
+        self.lines[self.cy].extend(first.chars());
+        self.cx = self.lines[self.cy].len();
+        for p in parts {
+            self.cy += 1;
+            self.lines.insert(self.cy, p.chars().collect());
+            self.cx = p.chars().count();
+        }
+        self.lines[self.cy].extend(tail);
     }
 
     pub fn newline(&mut self) {
@@ -350,7 +367,8 @@ impl Editor {
     }
 
     /// Per-character syntax colours for one line.
-    pub fn colorize(line: &[char]) -> Vec<Color> {
+    /// `in_comment` carries the state of an open `backtick comment` from one line to the next.
+    pub fn colorize(line: &[char], in_comment: &mut bool) -> Vec<Color> {
         let (base, kw, builtin, num, string, comment) = (
             Color(30, 30, 30),
             Color(0, 92, 197),
@@ -363,6 +381,24 @@ impl Editor {
         let mut i = 0;
         while i < line.len() {
             let c = line[i];
+            if *in_comment {
+                let s = i;
+                while i < line.len() && line[i] != '`' {
+                    i += 1;
+                }
+                if i < line.len() {
+                    i += 1;
+                    *in_comment = false;
+                }
+                out[s..i].fill(comment);
+                continue;
+            }
+            if c == '`' {
+                *in_comment = true;
+                out[i] = comment;
+                i += 1;
+                continue;
+            }
             if c == '#' || (c == '/' && line.get(i + 1) == Some(&'/')) {
                 out[i..].fill(comment);
                 break;
@@ -415,6 +451,11 @@ impl Editor {
         cv.fill_rect(0, 0, gut as i64, hi, Color(240, 240, 236));
         let rows = self.rows_visible(h);
         let cols = self.cols_visible(w);
+        // state of an open multi-line comment at the first visible line
+        let mut in_c = false;
+        for l in &self.lines[..self.top.min(self.lines.len())] {
+            Self::colorize(l, &mut in_c);
+        }
         let text_clip = (gut as i64, 0, wi - 1, (STATUS_H.min(h) as i64).max(hi - STATUS_H as i64));
         for r in 0..rows {
             let li = self.top + r;
@@ -446,7 +487,7 @@ impl Editor {
                 cv.glyph(nx + (k * FONT_W) as i64, y, ch, ncol, (0, 0, gut as i64, hi));
             }
             let line = &self.lines[li];
-            let colors = Self::colorize(line);
+            let colors = Self::colorize(line, &mut in_c);
             for c in self.left..line.len().min(self.left + cols + 1) {
                 let x = (gut + PAD + (c - self.left) * FONT_W) as i64;
                 cv.glyph(x, y, line[c], colors[c], text_clip);
@@ -544,7 +585,7 @@ mod tests {
     #[test]
     fn syntax_colors_classify_tokens() {
         let line: Vec<char> = "let a = 12; // hi".chars().collect();
-        let c = Editor::colorize(&line);
+        let c = Editor::colorize(&line, &mut false);
         assert_eq!(c[0], Color(0, 92, 197)); // keyword
         assert_eq!(c[8], Color(200, 100, 0)); // number
         assert_eq!(c[13], Color(130, 130, 130)); // comment
@@ -598,5 +639,36 @@ mod tests {
         // newline replaces a selection and keeps indentation rules
         e.handle_key(0xff0d, false);
         assert_eq!(e.text(), "let \n = 5;\nsecond line");
+    }
+
+    #[test]
+    fn multiline_backtick_comments_are_coloured_across_lines() {
+        let grey = Color(130, 130, 130);
+        let mut open = false;
+        let a: Vec<char> = "plot x; `start of".chars().collect();
+        let c1 = Editor::colorize(&a, &mut open);
+        assert!(open);
+        assert_eq!(c1[0], Color(0, 92, 197)); // "plot" keyword
+        assert_eq!(c1[8], grey);
+        let b: Vec<char> = "still comment` let".chars().collect();
+        let c2 = Editor::colorize(&b, &mut open);
+        assert!(!open);
+        assert_eq!((c2[0], c2[12]), (grey, grey));
+        assert_eq!(c2[15], Color(0, 92, 197)); // "let" after the comment closes
+    }
+
+    #[test]
+    fn paste_inserts_multiline_text_and_replaces_selection() {
+        let mut e = Editor::new("ab|cd");
+        e.cx = 3;
+        e.insert_text("X\r\nY\tZ\nW");
+        assert_eq!(e.text(), "abc"[..2].to_string() + "|X\nY    Z\nWcd");
+        assert_eq!((e.cy, e.cx), (2, 1));
+        e.anchor = Some((0, 0));
+        e.cy = 0;
+        e.cx = 2;
+        e.insert_text("!");
+        assert_eq!(e.text(), "!|X\nY    Z\nWcd");
+        assert_eq!(e.selected_text(), "");
     }
 }

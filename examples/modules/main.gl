@@ -1,0 +1,10 @@
+` Modules, dot access, strings and comments like this one `
+import "lib/mathx" as m;
+
+title(format("{} - demo", m.version));
+let k = 3;
+plot m.wave(x, k), "blue";
+plot m.square(x) / 10 - 4, "red";
+lock_view(true);          // the window cannot be panned or zoomed
+view(-8, 8, -5, 5);
+print(format("square(7) = {}, pi = {.4}", m.square(7), pi));

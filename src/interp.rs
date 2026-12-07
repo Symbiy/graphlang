@@ -5,6 +5,7 @@ use crate::parser;
 use crate::scene::Scene;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 pub type Res<T> = Result<T, String>;
@@ -41,6 +42,10 @@ impl Env {
             return Some(v.clone());
         }
         self.parent.as_ref().and_then(|p| p.get(n))
+    }
+    /// This scope's own bindings (used to build a module's export map).
+    pub fn snapshot(&self) -> BTreeMap<String, Value> {
+        self.vars.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
     pub fn define(&self, n: &str, v: Value) {
         self.vars.borrow_mut().insert(n.to_string(), v);
@@ -225,6 +230,8 @@ pub enum Flow {
 const MAX_DEPTH: usize = 20_000;
 
 pub struct Interp {
+    /// Constants (pi, e, ...) shared by the main program and every module.
+    pub prelude: EnvRef,
     pub globals: EnvRef,
     pub scene: Scene,
     pub capture: Option<String>,
@@ -234,7 +241,34 @@ pub struct Interp {
     pub allow_side_effects: bool,
     /// Optional wall-clock limit, checked in loops and calls (live preview must never hang the UI).
     pub deadline: Option<std::time::Instant>,
+    /// Directory that relative `import` paths are resolved against.
+    pub base_dir: PathBuf,
+    /// In-memory files (used by packed executables) consulted before the disk.
+    pub virtual_files: HashMap<String, String>,
+    modules: HashMap<String, Value>,
+    importing: Vec<String>,
     depth: usize,
+}
+
+/// Lexically normalise a path (resolve `.` and `..`) into a `/`-separated key.
+pub fn normalize_path(p: &Path) -> String {
+    let abs = p.is_absolute();
+    let mut parts: Vec<String> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(l) if l != "..") {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..".into());
+                }
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    let j = parts.join("/");
+    if abs { format!("/{j}") } else { j }
 }
 
 impl Default for Interp {
@@ -245,16 +279,31 @@ impl Default for Interp {
 
 impl Interp {
     pub fn new() -> Self {
-        let g = Env::new(None);
+        let prelude = Env::new(None);
         use std::f64::consts::*;
         for (n, v) in [("pi", PI), ("π", PI), ("e", E), ("tau", TAU), ("inf", f64::INFINITY), ("nan", f64::NAN)] {
-            g.define(n, Value::Num(v));
+            prelude.define(n, Value::Num(v));
         }
+        let g = Env::new(Some(prelude.clone()));
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(88172645463325252);
-        Interp { globals: g, scene: Scene::default(), capture: None, rng: seed | 1, callback_err: None, allow_side_effects: true, deadline: None, depth: 0 }
+        Interp {
+            prelude,
+            globals: g,
+            scene: Scene::default(),
+            capture: None,
+            rng: seed | 1,
+            callback_err: None,
+            allow_side_effects: true,
+            deadline: None,
+            base_dir: PathBuf::new(),
+            virtual_files: HashMap::new(),
+            modules: HashMap::new(),
+            importing: Vec::new(),
+            depth: 0,
+        }
     }
 
     pub fn check_deadline(&self) -> Res<()> {
@@ -264,6 +313,36 @@ impl Interp {
             }
             _ => Ok(()),
         }
+    }
+
+    fn import_module(&mut self, rel: &str) -> Res<Value> {
+        let mut name = rel.to_string();
+        if Path::new(&name).extension().is_none() {
+            name.push_str(".gl");
+        }
+        let key = normalize_path(&self.base_dir.join(&name));
+        if let Some(m) = self.modules.get(&key) {
+            return Ok(m.clone());
+        }
+        if self.importing.contains(&key) {
+            return Err(format!("circular import of '{rel}'"));
+        }
+        let src = match self.virtual_files.get(&key) {
+            Some(s) => s.clone(),
+            None => std::fs::read_to_string(&key).map_err(|e| format!("import '{rel}': cannot read {key}: {e}"))?,
+        };
+        let prog = parser::parse(&src).map_err(|e| format!("in module '{rel}': {e}"))?;
+        let menv = Env::new(Some(self.prelude.clone()));
+        let dir = Path::new(&key).parent().map(PathBuf::from).unwrap_or_default();
+        let saved = std::mem::replace(&mut self.base_dir, dir);
+        self.importing.push(key.clone());
+        let r = self.exec_block(&prog, &menv);
+        self.importing.pop();
+        self.base_dir = saved;
+        r.map_err(|e| format!("in module '{rel}': {e}"))?;
+        let m = Value::Map(Rc::new(RefCell::new(menv.snapshot())));
+        self.modules.insert(key, m.clone());
+        Ok(m)
     }
 
     pub fn out(&mut self, s: &str) {
@@ -466,6 +545,10 @@ impl Interp {
                     None => Value::Nil,
                 };
                 return Ok(Flow::Return(v));
+            }
+            Stmt::Import { path, alias } => {
+                let m = self.import_module(path)?;
+                env.define(alias, m);
             }
             Stmt::Break => return Ok(Flow::Break),
             Stmt::Continue => return Ok(Flow::Continue),
@@ -685,5 +768,60 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn backtick_comments_and_dot_access() {
+        assert_eq!(run("print(1); `a comment\nover two lines` print(2); // line\nprint(3); # also\nprint(4);"), "1\n2\n3\n4");
+        assert!(run("print(1); `never closed").contains("unterminated comment"));
+        assert_eq!(run("let s = \"a`b\"; print(s);"), "a`b");
+        assert_eq!(run("let m = {a: {b: 5}}; m.a.b = 6; m.c = [1, 2]; print(m.a.b, len(m.a), m.c[1]); print(1.5 + .5);"), "6 1 2\n2");
+    }
+
+    #[test]
+    fn string_functions() {
+        assert_eq!(run("print(format(\"{} + {.2} = {}  {{ok}}\", 1, 2.5, \"x\"));"), "1 + 2.50 = x  {ok}");
+        assert!(run("print(format(\"{}\"));").contains("not enough"));
+        assert_eq!(run("print(find(\"hello\", \"ll\"), find(\"hello\", \"z\"), count(\"banana\", \"an\"), repeat(\"ab\", 3));"), "2 -1 2 ababab");
+        assert_eq!(run("print(pad_left(\"7\", 3, \"0\") + \"|\" + pad_right(\"ab\", 4) + \"|\", ord(\"A\"), chr(98), reverse(\"abc\"), slice(\"abcdef\", 1, -1));"), "007|ab  | 65 b cba bcde");
+    }
+
+    fn run_in(dir: &std::path::Path, src: &str) -> String {
+        let (dir, src) = (dir.to_path_buf(), src.to_string());
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut it = Interp::new();
+                it.capture = Some(String::new());
+                it.base_dir = dir;
+                match it.run(&src) {
+                    Ok(()) => it.capture.unwrap().trim_end().to_string(),
+                    Err(e) => format!("ERR: {e}"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn imports() {
+        let dir = std::env::temp_dir().join(format!("graphlang_import_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("util.gl"), "print(\"loading util\");\nlet k = 21;\nfn double(x) { return x * 2 + zero(); }\nfn zero() { return 0; }\nlet hidden_call = double(1);").unwrap();
+        std::fs::write(dir.join("lib/deep.gl"), "import \"../util\" as u;\nfn quad(x) { return u.double(u.double(x)); }").unwrap();
+        std::fs::write(dir.join("a.gl"), "import \"b\" as b;").unwrap();
+        std::fs::write(dir.join("b.gl"), "import \"a\" as a;").unwrap();
+        // module sees pi, runs once, is cached, keeps its own scope
+        assert_eq!(
+            run_in(&dir, "import \"util\" as u; import \"util\"; import \"lib/deep\" as d; print(u.double(u.k), util.k, d.quad(5), round(pi * 100) / 100);"),
+            "loading util\n42 21 20 3.14"
+        );
+        // names in the module are not leaked into the importer
+        assert!(run_in(&dir, "import \"util\" as u; print(k);").contains("undefined variable 'k'"));
+        assert!(run_in(&dir, "import \"a\" as a;").contains("circular import"));
+        assert!(run_in(&dir, "import \"nope\" as n;").contains("cannot read"));
+        assert!(run_in(&dir, "import 5;").contains("quoted file name"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

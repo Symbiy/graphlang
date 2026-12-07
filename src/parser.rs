@@ -5,8 +5,8 @@ use std::rc::Rc;
 type Res<T> = Result<T, String>;
 
 const KEYWORDS: &[&str] = &[
-    "let", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "plot", "true",
-    "false", "nil",
+    "let", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "plot", "import",
+    "true", "false", "nil",
 ];
 
 pub fn parse(src: &str) -> Res<Vec<Stmt>> {
@@ -122,6 +122,26 @@ impl Parser {
     }
 
     fn stmt(&mut self) -> Res<Stmt> {
+        if self.eat_kw("import") {
+            let line = self.line();
+            let path = match self.bump() {
+                Tok::Str(p) => p,
+                _ => return Err(format!("line {line}: import expects a quoted file name, e.g. import \"utils\" as u;")),
+            };
+            let alias = if matches!(self.peek(), Tok::Ident(a) if a == "as") {
+                self.bump();
+                self.ident()?
+            } else {
+                let stem = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let ok = !stem.is_empty() && !stem.chars().next().unwrap().is_ascii_digit() && stem.chars().all(|c| c.is_alphanumeric() || c == '_');
+                if !ok || KEYWORDS.contains(&stem.as_str()) {
+                    return Err(format!("line {line}: '{path}' is not a valid name, write: import \"{path}\" as name;"));
+                }
+                stem
+            };
+            self.end_stmt()?;
+            return Ok(Stmt::Import { path, alias });
+        }
         if self.eat_kw("let") {
             let n = self.ident()?;
             self.expect_p("=")?;
@@ -311,6 +331,13 @@ impl Parser {
                 let i = self.expr()?;
                 self.expect_p("]")?;
                 e = Expr::Index(Box::new(e), Box::new(i));
+            } else if self.eat_p(".") {
+                // a.b is shorthand for a["b"] (maps and modules)
+                let line = self.line();
+                match self.bump() {
+                    Tok::Ident(name) => e = Expr::Index(Box::new(e), Box::new(Expr::Str(name))),
+                    _ => return Err(format!("line {line}: expected a name after '.'")),
+                }
             } else {
                 return Ok(e);
             }

@@ -30,12 +30,14 @@ pub struct State {
     pub pane_w: u32,
     /// Whether plain `q`/Esc quit (disabled in the editor, where Ctrl+Q is used).
     pub quit_keys: bool,
+    /// Program called lock_view(true): panning, zooming and resetting are disabled.
+    pub locked: bool,
     drag: Option<(i16, i16, View)>,
 }
 
 impl State {
     pub fn new(view: View, w: u32, h: u32) -> Self {
-        State { view, home: view, w, h, pane_w: 0, quit_keys: true, drag: None }
+        State { view, home: view, w, h, pane_w: 0, quit_keys: true, locked: false, drag: None }
     }
 
     /// Width in pixels of the graph area.
@@ -72,6 +74,12 @@ impl State {
                 if (nw == self.w && nh == self.h) || nw <= self.pane_w || nh == 0 {
                     return Action::None;
                 }
+                if self.locked {
+                    // the view is fixed in world units; the picture simply stretches
+                    self.w = nw;
+                    self.h = nh;
+                    return Action::Redraw;
+                }
                 // keep the scale (pixels per unit) and the top-left corner
                 let new_gw = nw - self.pane_w;
                 let v = self.view;
@@ -82,6 +90,7 @@ impl State {
                 self.h = nh;
                 Action::Redraw
             }
+            Event::Button { button: 1, .. } | Event::Button { button: 4 | 5, .. } | Event::Motion { .. } if self.locked => Action::None,
             Event::Button { button: 1, x, y, press } => {
                 self.drag = if press { Some((x, y, self.view)) } else { None };
                 Action::None
@@ -106,6 +115,7 @@ impl State {
                 let (cx, cy) = (self.gw() as f64 / 2.0, self.h as f64 / 2.0);
                 match sym {
                     0x71 | 0xff1b if self.quit_keys => Action::Quit,
+                    _ if self.locked => Action::None,
                     0x72 => {
                         self.view = self.home;
                         Action::Redraw
@@ -148,6 +158,7 @@ pub fn run(it: &mut Interp) -> Result<(), String> {
     let title = if it.scene.title.is_empty() { "GraphLang".to_string() } else { it.scene.title.clone() };
     let mut win = Window::open(&title, w0, h0)?;
     let mut st = State::new(default_view(&it.scene), w0 as u32, h0 as u32);
+    st.locked = it.scene.lock_view;
     let mut frame = draw_canvas(it, st.view, st.w, st.h).to_bgra();
     win.put_image(st.w, st.h, &frame)?;
     loop {
@@ -195,8 +206,9 @@ enum Focus {
 }
 
 /// Run `src`. `live` runs are sandboxed (no file writes) and time-limited.
-fn execute(src: &str, live: bool) -> (Result<Interp, String>, String) {
+fn execute(src: &str, live: bool, base_dir: &std::path::Path) -> (Result<Interp, String>, String) {
     let mut it = Interp::new();
+    it.base_dir = base_dir.to_path_buf();
     it.capture = Some(String::new());
     it.allow_side_effects = !live;
     it.deadline = if live { Some(Instant::now() + Duration::from_secs(1)) } else { None };
@@ -225,6 +237,11 @@ pub struct Session {
     run_pending: Option<bool>, // Some(live)
     need_graph: bool,
     repaint: bool,
+    /// Text the window should place on the clipboard (set by Ctrl+C / Ctrl+X).
+    pub clipboard_out: Option<String>,
+    /// Set by Ctrl+V: the window should fetch the clipboard and send back `Event::Paste`.
+    pub want_paste: bool,
+    base_dir: PathBuf,
     editor_drag: bool,
     last_click: Option<(Instant, i16, i16)>,
 }
@@ -249,7 +266,11 @@ impl Session {
             repaint: true,
             editor_drag: false,
             last_click: None,
+            clipboard_out: None,
+            want_paste: false,
+            base_dir: PathBuf::new(),
         };
+        s.base_dir = s.path.as_ref().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
         s.st.pane_w = PANE_W;
         s.st.quit_keys = false;
         s.run_now(true);
@@ -264,19 +285,30 @@ impl Session {
     }
 
     fn run_now(&mut self, live: bool) {
-        let (res, out) = execute(&self.ed.text(), live);
+        let (res, out) = execute(&self.ed.text(), live, &self.base_dir);
         self.live_sandbox = live;
         match res {
             Ok(it) => {
                 self.error = None;
-                match it.scene.view {
-                    Some(v) if self.last_prog_view != Some(v) => {
-                        self.st.view = v;
-                        self.st.home = v;
-                        self.last_prog_view = Some(v);
+                self.st.locked = it.scene.lock_view;
+                if self.st.locked {
+                    // a locked view always shows exactly what the program asked for
+                    let v = it.scene.view.unwrap_or_else(|| {
+                        default_view(&crate::scene::Scene { width: self.st.gw(), height: self.st.h, ..Default::default() })
+                    });
+                    self.st.view = v;
+                    self.st.home = v;
+                    self.last_prog_view = it.scene.view;
+                } else {
+                    match it.scene.view {
+                        Some(v) if self.last_prog_view != Some(v) => {
+                            self.st.view = v;
+                            self.st.home = v;
+                            self.last_prog_view = Some(v);
+                        }
+                        None => self.last_prog_view = None,
+                        _ => {}
                     }
-                    None => self.last_prog_view = None,
-                    _ => {}
                 }
                 self.cur = it; // keep the last good program on screen while typing breaks things
             }
@@ -300,6 +332,13 @@ impl Session {
     pub fn on_event(&mut self, e: Event) -> bool {
         let pane = self.st.pane_w as i32;
         match &e {
+            Event::Paste(text) => {
+                self.ed.insert_text(text);
+                self.note = None;
+                self.run_pending = Some(true);
+                self.repaint = true;
+                return false;
+            }
             Event::Key { sym, pressed: true, state } => {
                 let ctrl = state & 4 != 0;
                 match *sym {
@@ -308,6 +347,44 @@ impl Session {
                         return false;
                     }
                     0x71 | 0x51 if ctrl => return true,
+                    0x63 | 0x43 | 0x78 | 0x58 if ctrl && self.focus == Focus::Editor => {
+                        let cut = matches!(*sym, 0x78 | 0x58);
+                        let t = self.ed.selected_text();
+                        if !t.is_empty() {
+                            self.clipboard_out = Some(t);
+                            if cut {
+                                self.ed.delete_selection();
+                                self.note = None;
+                                self.run_pending = Some(true);
+                            }
+                            self.repaint = true;
+                        }
+                        return false;
+                    }
+                    0x76 | 0x56 if ctrl && self.focus == Focus::Editor => {
+                        self.want_paste = true;
+                        return false;
+                    }
+                    // classic CUA aliases: Ctrl+Insert copy, Shift+Insert paste, Shift+Delete cut
+                    0xff63 if self.focus == Focus::Editor && (ctrl || state & 1 != 0) => {
+                        if ctrl {
+                            let t = self.ed.selected_text();
+                            if !t.is_empty() {
+                                self.clipboard_out = Some(t);
+                            }
+                        } else {
+                            self.want_paste = true;
+                        }
+                        return false;
+                    }
+                    0xffff if self.focus == Focus::Editor && state & 1 != 0 && self.ed.selection().is_some() => {
+                        self.clipboard_out = Some(self.ed.selected_text());
+                        self.ed.delete_selection();
+                        self.note = None;
+                        self.run_pending = Some(true);
+                        self.repaint = true;
+                        return false;
+                    }
                     0x61 | 0x41 if ctrl && self.focus == Focus::Editor => {
                         self.ed.select_all();
                         self.repaint = true;
@@ -456,6 +533,14 @@ pub fn run_editor(path: Option<PathBuf>, text: String) -> Result<(), String> {
             if s.on_event(e) {
                 return Ok(());
             }
+            if let Some(t) = s.clipboard_out.take() {
+                win.set_clipboard(&t)?;
+            }
+            if std::mem::take(&mut s.want_paste) {
+                if let Some(t) = win.request_paste()? {
+                    s.on_event(Event::Paste(t));
+                }
+            }
         }
     }
 }
@@ -601,6 +686,65 @@ mod tests {
         assert!(!s.frame().is_empty());
     }
 
+    #[test]
+    fn clipboard_keys_copy_cut_paste() {
+        let mut s = Session::new(None, "plot x;\nplot -x;".into());
+        s.ed.anchor = Some((0, 0));
+        s.ed.cy = 0;
+        s.ed.cx = 4;
+        s.on_event(Event::Key { sym: 0x63, pressed: true, state: 4 }); // Ctrl+C
+        assert_eq!(s.clipboard_out.take().as_deref(), Some("plot"));
+        assert_eq!(s.ed.text(), "plot x;\nplot -x;");
+        s.on_event(Event::Key { sym: 0x78, pressed: true, state: 4 }); // Ctrl+X
+        assert_eq!(s.clipboard_out.take().as_deref(), Some("plot"));
+        assert_eq!(s.ed.text(), " x;\nplot -x;");
+        s.on_event(Event::Key { sym: 0x76, pressed: true, state: 4 }); // Ctrl+V asks the window
+        assert!(s.want_paste);
+        s.on_event(Event::Paste("plot x^2;\nplot".into()));
+        s.update();
+        assert_eq!(s.ed.text(), "plot x^2;\nplot x;\nplot -x;");
+        assert!(s.error.is_none(), "{:?}", s.error);
+        // copying with nothing selected leaves the clipboard alone
+        s.on_event(Event::Key { sym: 0x63, pressed: true, state: 4 });
+        assert!(s.clipboard_out.is_none());
+    }
+
+    #[test]
+    fn lock_view_disables_pan_zoom_reset_and_snaps_view() {
+        let mut s = Session::new(None, "plot x;\nview(-3, 3, -2, 2);\nlock_view(true);".into());
+        assert!(s.st.locked);
+        let v = s.st.view;
+        assert_eq!((v.xmin, v.xmax), (-3.0, 3.0));
+        s.on_event(Event::Button { button: 1, x: PANE_W as i16 + 10, y: 10, press: true });
+        s.on_event(Event::Motion { x: PANE_W as i16 + 200, y: 100, state: 0x100 });
+        s.on_event(Event::Button { button: 4, x: PANE_W as i16 + 200, y: 100, press: true });
+        s.on_event(Event::Key { sym: 0x2b, pressed: true, state: 0 });
+        s.on_event(Event::Key { sym: 0xff53, pressed: true, state: 0 });
+        assert_eq!(s.st.view, v);
+        // resizing keeps the same world rectangle
+        s.on_event(Event::Resize(PANE_W as u16 + 400, 300));
+        assert_eq!(s.st.view, v);
+        // unlocking (edit the program) frees the view again
+        s.ed = Editor::new("plot x;\nview(-3, 3, -2, 2);\nlock_view(false);");
+        s.on_event(Event::Key { sym: 0xffc2, pressed: true, state: 0 });
+        s.update();
+        assert!(!s.st.locked);
+        s.on_event(Event::Button { button: 1, x: PANE_W as i16 + 10, y: 10, press: true });
+        s.on_event(Event::Button { button: 4, x: PANE_W as i16 + 100, y: 100, press: true });
+        assert_ne!(s.st.view, v);
+    }
+
+    #[test]
+    fn editor_resolves_imports_relative_to_the_file() {
+        let dir = std::env::temp_dir().join(format!("graphlang_editor_import_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helper.gl"), "fn f(x) { return x * 3; }").unwrap();
+        let s = Session::new(Some(dir.join("main.gl")), "import \"helper\" as h;\nplot h.f(x);".into());
+        assert!(s.error.is_none(), "{:?}", s.error);
+        assert_eq!(s.cur.scene.items.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Needs an X server; skipped silently otherwise. Run with `xvfb-run -a cargo test`.
     #[test]
     fn x11_roundtrip() {
@@ -625,11 +769,11 @@ mod tests {
     /// Writes /tmp/graphlang_editor_frame.png so the rendered editor can be inspected.
     #[test]
     fn render_editor_frame_to_png() {
-        let src = "title(\"Demo\");\nlet a = 2;\n// type here, the graph updates live\nplot a*sin(x), \"red\";\nplot cos(x) / (1 + x^2);\nfn sq(n) {\n    return n * n;\n}\nprint(sq(7));\nimplicit(|x, y| x^2 + y^2 - 25, \"green\");\nview(-8, 8, -5, 5);";
+        let src = "`A multi-line comment in backticks:\nit can span lines.`\ntitle(format(\"{} demo\", \"GraphLang\"));\nlet a = 2;   // line comments still work\nplot a*sin(x), \"red\";\nplot cos(x) / (1 + x^2);\nfn sq(n) {\n    return n * n;\n}\nprint(format(\"sq(7) = {}\", sq(7)));\nimplicit(|x, y| x^2 + y^2 - 25, \"green\");\nview(-8, 8, -5, 5);\nlock_view(true);";
         let mut s = Session::new(None, src.into());
-        s.ed.cy = 3;
+        s.ed.cy = 5;
         s.ed.cx = 12;
-        s.ed.anchor = Some((3, 5));
+        s.ed.anchor = Some((5, 5));
         s.ed.handle_key(0xff54, true); // extend selection down one line
         s.update();
         let bgra = s.frame();

@@ -9,6 +9,10 @@ A Desmos-inspired programming language where graphing is built in. Write real pr
 | Language (lexer, parser, interpreter, closures, recursion, maps, strings) | working, tested |
 | Lists of lists, no size caps, Desmos-style broadcasting (`[1,2]*2`) | working, tested |
 | File handling (`read_file`, `write_file`, `append_file`, `lines`, `exists`, `list_dir`, `remove_file`) | working, tested |
+| Modules: `import "file" as name;`, cached, circular imports detected, bundled into exported executables | working, tested |
+| Strings: escapes, `+`, indexing, `format`, `find`, `count`, `repeat`, `pad_left/right`, `ord`/`chr`, `split`, `join`, `slice`, ... | working, tested |
+| Comments: `` `backtick comments` `` (may span lines), `// line`, `# line` | working, tested |
+| `lock_view(true)`: window cannot pan/zoom, the view stays as the program set it | working, tested |
 | Plot compiler: pure-math functions compile to bytecode and evaluate in parallel on all cores | working (~33M evals/s on 2 cores vs ~3.4M/s interpreted) |
 | Plot kinds: `plot`, `parametric`, `implicit`, `points`, `line` | working |
 | SVG and PNG output (`gl run file.gl --svg a.svg --png a.png`) | working |
@@ -50,6 +54,11 @@ write_file("fib.txt", join(table, "\n"));
 ```
 
 - Types: number, bool, string, list, map, function, nil. Statements end with `;` (optional before `}`).
+- Comments: `` `anything between backticks, even across lines` ``, plus `// to end of line` and `# to end of line`.
+- Strings: `"a" + 1` concatenates; `s[0]`, `len(s)`; `format("{} is {.2}", name, 3.14159)` (`{}` any value, `{.N}` N decimals, `{{` `}}` literal braces); `find`, `count`, `repeat`, `pad_left(s, n, "0")`, `pad_right`, `ord`, `chr`, `split`, `join`, `slice`, `replace`, `upper`, `lower`, `trim`, `starts_with`, `ends_with`, `chars`.
+- Maps: `{name: "x", "k": 1}`; read and write with `m["k"]` or `m.k` (and `m.a.b = 5`).
+- Modules: `import "lib/mathx" as m;` runs `lib/mathx.gl` once (paths are relative to the importing file, `.gl` is added if missing) and binds its top-level names as a map: `m.square(3)`. Without `as`, the file name is used (`import "util";` gives `util`). A module sees the constants (`pi`, `e`, ...) and its own names, not yours. Plots made inside a module appear on the graph. `gl build` bundles every imported module into the executable. Imports must be statements (top level, or inside blocks/function bodies).
+- `lock_view(true)` freezes the window's viewport (pan, zoom, reset and arrow keys do nothing); `view(xmin, xmax, ymin, ymax)` sets what it shows. In the editor the locked view always snaps to what the program says.
 - `2x^2` means `2*(x^2)` (implicit multiplication after a number literal).
 - Arithmetic broadcasts over lists, including nested ones: `sqrt([[1,4],[9]])`.
 - `log(x)` is natural log, `log(x, base)` takes a base.
@@ -62,6 +71,7 @@ write_file("fib.txt", join(table, "\n"));
 |---|---|
 | typing, Enter, Backspace, Delete, Tab, arrows, Home/End, PgUp/PgDn | edit text (Enter auto-indents, `}` dedents) |
 | click in the code pane | place cursor; mouse wheel scrolls the code |
+| Ctrl+C / Ctrl+X / Ctrl+V | copy / cut / paste (system clipboard) |
 | click and drag; double-click a word; Shift+arrows/Home/End/PgUp/PgDn; Ctrl+A | select text (typing, Enter, Backspace or Delete replaces/removes it; plain Left/Right collapse it) |
 | click in the graph, then drag / scroll / `+` `-` / arrows / `r` | pan, zoom, reset the view |
 | Ctrl+Enter or F5 | run the program for real |
@@ -70,7 +80,9 @@ write_file("fib.txt", join(table, "\n"));
 
 While you type, the program re-runs in a **safe preview**: `write_file`, `append_file`, `remove_file`, `input` and `exit` are refused and each run has a 1 second limit, so a half-typed `while true {}` cannot freeze the window or touch your files. Ctrl+Enter runs without those limits. If a keystroke breaks the program, the error is shown and the last working graph stays on screen.
 
-Not in the editor yet: copy/cut/paste (needs the X11 selection protocol), undo/redo, find.
+Clipboard: Ctrl+C / Ctrl+X / Ctrl+V (also Ctrl+Insert, Shift+Insert, Shift+Delete) work with other applications through the X11 selection protocol. Without a clipboard manager running, text you copied from GraphLang disappears when the GraphLang window closes (an X11 property: the owner serves the text).
+
+Not in the editor yet: undo/redo, find, a prompt for unsaved changes.
 
 ## Roadmap
 

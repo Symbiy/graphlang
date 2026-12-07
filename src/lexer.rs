@@ -15,7 +15,7 @@ pub struct Token {
 
 const PUNCT: &[&str] = &[
     "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "+", "-", "*", "/", "%", "^", "<",
-    ">", "=", "!", "(", ")", "[", "]", "{", "}", ",", ";", ":", "|",
+    ">", "=", "!", "(", ")", "[", "]", "{", "}", ",", ";", ":", "|", ".",
 ];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -32,6 +32,25 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         }
         if ch.is_whitespace() {
             i += 1;
+            continue;
+        }
+        if ch == '`' {
+            // `comment`: everything up to the next backtick, may span lines
+            let start_line = line;
+            i += 1;
+            loop {
+                if i >= c.len() {
+                    return Err(format!("line {start_line}: unterminated comment (missing closing `)"));
+                }
+                if c[i] == '`' {
+                    i += 1;
+                    break;
+                }
+                if c[i] == '\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
             continue;
         }
         if ch == '#' || (ch == '/' && c.get(i + 1) == Some(&'/')) {

@@ -41,4 +41,6 @@ pub enum Stmt {
     Return(Option<Expr>),
     Break,
     Continue,
+    /// `import "path" as name;` binds the module's top-level names as a map.
+    Import { path: String, alias: String },
 }

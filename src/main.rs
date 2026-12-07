@@ -46,9 +46,10 @@ fn real_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // App mode: this executable carries its own program.
-    if let Some(src) = pack::embedded_script() {
+    if let Some(bundle) = pack::embedded() {
         let mut it = Interp::new();
-        it.run(&src)?;
+        it.virtual_files = bundle.files.into_iter().collect();
+        it.run(&bundle.main)?;
         let stem = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or("graph".into());
         return finish(&mut it, None, None, &stem, true);
     }
@@ -64,6 +65,7 @@ fn real_main() -> Result<(), String> {
                 it.scene.width = w.parse().map_err(|_| "bad width")?;
                 it.scene.height = h.parse().map_err(|_| "bad height")?;
             }
+            it.base_dir = std::path::Path::new(file).parent().map(PathBuf::from).unwrap_or_default();
             it.run(&src)?;
             let stem = std::path::Path::new(file).with_extension("");
             finish(&mut it, opt("--svg").map(Into::into), opt("--png").map(Into::into), &stem.to_string_lossy(), !args.iter().any(|a| a == "--no-window"))
@@ -73,8 +75,10 @@ fn real_main() -> Result<(), String> {
             let out = opt("-o").ok_or("missing -o <output>")?;
             let src = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
             graphlang::parser::parse(&src)?; // fail early on syntax errors
-            pack::build(&src, std::path::Path::new(&out)).map_err(|e| e.to_string())?;
-            eprintln!("built {out}");
+            let files = pack::collect_modules(std::path::Path::new(file), &src)?;
+            let n = files.len();
+            pack::build(&src, files, std::path::Path::new(&out)).map_err(|e| e.to_string())?;
+            eprintln!("built {out} (bundled {n} imported module{})", if n == 1 { "" } else { "s" });
             Ok(())
         }
         Some("edit") => {

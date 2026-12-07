@@ -75,10 +75,12 @@ pub struct Scene {
     pub width: u32,
     pub height: u32,
     pub grid: bool,
+    /// When true the window cannot pan/zoom: the view stays exactly as the program set it.
+    pub lock_view: bool,
 }
 
 impl Default for Scene {
     fn default() -> Self {
-        Scene { items: Vec::new(), view: None, title: String::new(), width: 900, height: 600, grid: true }
+        Scene { items: Vec::new(), view: None, title: String::new(), width: 900, height: 600, grid: true, lock_view: false }
     }
 }

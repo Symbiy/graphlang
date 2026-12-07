@@ -1,0 +1,4 @@
+` A small module: everything defined at its top level is available as mathx.name `
+fn square(x) { return x * x; }
+fn wave(x, k) { return sin(k * x) / (1 + square(x) / 10); }
+let version = "mathx 1.0";

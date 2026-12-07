@@ -18,6 +18,12 @@ pub enum Event {
     Button { button: u8, x: i16, y: i16, press: bool },
     Motion { x: i16, y: i16, state: u16 },
     Close,
+    /// Text pasted from the clipboard (answer to `request_paste`).
+    Paste(String),
+    // Selection protocol traffic; handled inside `next_event`, never returned to callers.
+    SelRequest { requestor: u32, selection: u32, target: u32, property: u32, time: u32 },
+    SelNotify { target: u32, property: u32 },
+    SelClear,
 }
 
 enum Conn {
@@ -89,6 +95,15 @@ fn read_auth(display_num: &str) -> (Vec<u8>, Vec<u8>) {
     (vec![], vec![])
 }
 
+#[derive(Default, Clone, Copy)]
+struct Atoms {
+    clipboard: u32,
+    utf8: u32,
+    targets: u32,
+    paste_prop: u32,
+    incr: u32,
+}
+
 pub struct Window {
     conn: Conn,
     buf: Vec<u8>,
@@ -102,6 +117,10 @@ pub struct Window {
     per_key: usize,
     min_kc: u8,
     wm_delete: u32,
+    atoms: Atoms,
+    clip_text: String,
+    owns_clip: bool,
+    tried_string: bool,
 }
 
 impl Window {
@@ -113,29 +132,61 @@ impl Window {
         let display = std::env::var("DISPLAY").map_err(|_| "DISPLAY is not set (no X server / XWayland)".to_string())?;
         let (host, rest) = display.split_once(':').ok_or("bad DISPLAY")?;
         let num = rest.split('.').next().unwrap_or("0");
-        let conn = if host.is_empty() || host == "unix" {
-            Conn::Unix(UnixStream::connect(format!("/tmp/.X11-unix/X{num}")).map_err(|e| format!("cannot connect to X server: {e}"))?)
-        } else {
-            let port = 6000 + num.parse::<u16>().map_err(|_| "bad DISPLAY number")?;
-            Conn::Tcp(TcpStream::connect((host, port)).map_err(|e| format!("cannot connect to X server: {e}"))?)
-        };
-        let mut win = Window {
-            conn,
-            buf: Vec::new(),
-            pending: VecDeque::new(),
-            wid: 0,
-            root: 0,
-            gc: 0,
-            depth: 24,
-            max_req_words: 65535,
-            keysyms: Vec::new(),
-            per_key: 0,
-            min_kc: 8,
-            wm_delete: 0,
-        };
-        win.handshake(num)?;
-        win.create(title, w, h)?;
-        Ok(win)
+        // Some X servers drop a connection that arrives while another one is being set up
+        // (an independent raw-socket client sees the same), so retry the handshake a few times.
+        let mut last_err = String::new();
+        for attempt in 0..6 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(15 * attempt));
+            }
+            let conn = if host.is_empty() || host == "unix" {
+                match UnixStream::connect(format!("/tmp/.X11-unix/X{num}")) {
+                    Ok(s) => Conn::Unix(s),
+                    Err(e) => {
+                        last_err = format!("cannot connect to X server: {e}");
+                        continue;
+                    }
+                }
+            } else {
+                let port = 6000 + num.parse::<u16>().map_err(|_| "bad DISPLAY number")?;
+                match TcpStream::connect((host, port)) {
+                    Ok(s) => Conn::Tcp(s),
+                    Err(e) => {
+                        last_err = format!("cannot connect to X server: {e}");
+                        continue;
+                    }
+                }
+            };
+            let mut win = Window {
+                conn,
+                buf: Vec::new(),
+                pending: VecDeque::new(),
+                wid: 0,
+                root: 0,
+                gc: 0,
+                depth: 24,
+                max_req_words: 65535,
+                keysyms: Vec::new(),
+                per_key: 0,
+                min_kc: 8,
+                wm_delete: 0,
+                atoms: Atoms::default(),
+                clip_text: String::new(),
+                owns_clip: false,
+                tried_string: false,
+            };
+            match win.handshake(num) {
+                Ok(()) => {}
+                Err(e) if e.contains("refused the connection") => return Err(format!("X handshake: {e}")),
+                Err(e) => {
+                    last_err = format!("X handshake: {e}");
+                    continue;
+                }
+            }
+            win.create(title, w, h).map_err(|e| format!("X window setup: {e}"))?;
+            return Ok(win);
+        }
+        Err(last_err)
     }
 
     fn fill(&mut self, need: usize, block: bool) -> Result<bool, String> {
@@ -257,8 +308,12 @@ impl Window {
     }
 
     fn change_property(&mut self, prop: u32, ty: u32, format: u8, data: &[u8]) -> Result<(), String> {
+        self.change_property_on(self.wid, prop, ty, format, data)
+    }
+
+    fn change_property_on(&mut self, win: u32, prop: u32, ty: u32, format: u8, data: &[u8]) -> Result<(), String> {
         let mut r = vec![18, 0, 0, 0];
-        p32(&mut r, self.wid);
+        p32(&mut r, win);
         p32(&mut r, prop);
         p32(&mut r, ty);
         r.extend_from_slice(&[format, 0, 0, 0]);
@@ -304,6 +359,15 @@ impl Window {
         self.wm_delete = self.intern_atom("WM_DELETE_WINDOW")?;
         let d = self.wm_delete.to_le_bytes();
         self.change_property(protocols, 4, 32, &d)?;
+
+        // clipboard atoms
+        self.atoms = Atoms {
+            clipboard: self.intern_atom("CLIPBOARD")?,
+            utf8: self.intern_atom("UTF8_STRING")?,
+            targets: self.intern_atom("TARGETS")?,
+            paste_prop: self.intern_atom("GL_PASTE")?,
+            incr: self.intern_atom("INCR")?,
+        };
 
         // keyboard mapping
         let count = 255 - self.min_kc as usize;
@@ -377,38 +441,149 @@ impl Window {
             6 => Event::Motion { x: g16(p, 24) as i16, y: g16(p, 26) as i16, state: g16(p, 28) },
             12 => Event::Expose,
             22 => Event::Resize(g16(p, 20), g16(p, 22)),
+            29 => Event::SelClear,
+            30 => Event::SelRequest { time: g32(p, 4), requestor: g32(p, 12), selection: g32(p, 16), target: g32(p, 20), property: g32(p, 24) },
+            31 => Event::SelNotify { target: g32(p, 16), property: g32(p, 20) },
             33 if g32(p, 12) == self.wm_delete => Event::Close,
             _ => return None,
         })
     }
 
     /// Next event. With `block == false` returns `Ok(None)` when nothing is waiting.
+    /// Clipboard protocol traffic is serviced here; only `Event::Paste` surfaces.
     pub fn next_event(&mut self, block: bool) -> Result<Option<Event>, String> {
         loop {
-            if let Some(e) = self.pending.pop_front() {
-                return Ok(Some(e));
-            }
-            if !self.fill(32, block)? {
-                return Ok(None);
-            }
-            let pkt = self.take(32);
-            if pkt[0] == 0 {
-                eprintln!("X protocol error {} (request opcode {})", pkt[1], pkt[10]);
-                continue;
-            }
-            if pkt[0] == 1 {
-                continue; // stray reply
-            }
-            if let Some(e) = self.parse_event(&pkt) {
-                return Ok(Some(e));
+            let ev = if let Some(e) = self.pending.pop_front() {
+                e
+            } else {
+                if !self.fill(32, block)? {
+                    return Ok(None);
+                }
+                let pkt = self.take(32);
+                if pkt[0] == 0 {
+                    eprintln!("X protocol error {} (request opcode {})", pkt[1], pkt[10]);
+                    continue;
+                }
+                if pkt[0] == 1 {
+                    continue; // stray reply
+                }
+                match self.parse_event(&pkt) {
+                    Some(e) => e,
+                    None => continue,
+                }
+            };
+            match ev {
+                Event::SelRequest { requestor, selection, target, property, time } => {
+                    self.answer_request(requestor, selection, target, property, time)?
+                }
+                Event::SelClear => self.owns_clip = false,
+                Event::SelNotify { target, property } => {
+                    if let Some(t) = self.finish_paste(property, target)? {
+                        return Ok(Some(Event::Paste(t)));
+                    }
+                }
+                other => return Ok(Some(other)),
             }
         }
     }
 
+    /// Put `text` on the CLIPBOARD (we become the selection owner and serve requests from other apps).
+    /// Note: without a clipboard manager the text disappears when this window closes.
+    pub fn set_clipboard(&mut self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.clip_text = text.to_string();
+        self.owns_clip = true;
+        let mut r = vec![22, 0, 4, 0];
+        p32(&mut r, self.wid);
+        p32(&mut r, self.atoms.clipboard);
+        p32(&mut r, 0); // CurrentTime
+        self.send(&r)
+    }
+
+    /// Ask for the clipboard text. If we own it the text is returned immediately;
+    /// otherwise the answer arrives later as `Event::Paste`.
+    pub fn request_paste(&mut self) -> Result<Option<String>, String> {
+        if self.owns_clip {
+            return Ok(Some(self.clip_text.clone()));
+        }
+        self.tried_string = false;
+        self.convert_selection(self.atoms.utf8)?;
+        Ok(None)
+    }
+
+    fn convert_selection(&mut self, target: u32) -> Result<(), String> {
+        let mut r = vec![24, 0, 6, 0];
+        p32(&mut r, self.wid);
+        p32(&mut r, self.atoms.clipboard);
+        p32(&mut r, target);
+        p32(&mut r, self.atoms.paste_prop);
+        p32(&mut r, 0);
+        self.send(&r)
+    }
+
+    fn answer_request(&mut self, requestor: u32, selection: u32, target: u32, property: u32, time: u32) -> Result<(), String> {
+        let prop = if property == 0 { target } else { property }; // obsolete clients send no property
+        let mut ok = false;
+        const STRING: u32 = 31;
+        if selection == self.atoms.clipboard && self.owns_clip {
+            if target == self.atoms.targets {
+                let mut d = Vec::new();
+                for a in [self.atoms.targets, self.atoms.utf8, STRING] {
+                    d.extend_from_slice(&a.to_le_bytes());
+                }
+                self.change_property_on(requestor, prop, 4, 32, &d)?;
+                ok = true;
+            } else if (target == self.atoms.utf8 || target == STRING) && self.clip_text.len() + 100 < self.max_req_words * 4 {
+                let data = self.clip_text.clone().into_bytes();
+                self.change_property_on(requestor, prop, target, 8, &data)?;
+                ok = true;
+            }
+        }
+        let mut e = [0u8; 32];
+        e[0] = 31; // SelectionNotify
+        e[4..8].copy_from_slice(&time.to_le_bytes());
+        e[8..12].copy_from_slice(&requestor.to_le_bytes());
+        e[12..16].copy_from_slice(&selection.to_le_bytes());
+        e[16..20].copy_from_slice(&target.to_le_bytes());
+        e[20..24].copy_from_slice(&(if ok { prop } else { 0 }).to_le_bytes());
+        self.send_event_to(requestor, e)
+    }
+
+    fn finish_paste(&mut self, property: u32, target: u32) -> Result<Option<String>, String> {
+        if property == 0 {
+            // conversion refused: retry once with the legacy STRING target
+            if target == self.atoms.utf8 && !self.tried_string {
+                self.tried_string = true;
+                self.convert_selection(31)?;
+            }
+            return Ok(None);
+        }
+        let mut r = vec![20, 1, 6, 0]; // GetProperty, delete = true
+        p32(&mut r, self.wid);
+        p32(&mut r, property);
+        p32(&mut r, 0); // AnyPropertyType
+        p32(&mut r, 0);
+        p32(&mut r, 0x0010_0000);
+        self.send(&r)?;
+        let rep = self.wait_reply()?;
+        let (format, ty, len) = (rep[1], g32(&rep, 8), g32(&rep, 16) as usize);
+        if ty == self.atoms.incr || format != 8 {
+            return Ok(None); // incremental (huge) transfers are not supported
+        }
+        let end = (32 + len).min(rep.len());
+        Ok(Some(String::from_utf8_lossy(&rep[32..end]).into_owned()))
+    }
+
     /// Deliver a synthetic event to our own window (used by tests).
     pub fn send_to_self(&mut self, event: [u8; 32]) -> Result<(), String> {
+        self.send_event_to(self.wid, event)
+    }
+
+    fn send_event_to(&mut self, dest: u32, event: [u8; 32]) -> Result<(), String> {
         let mut r = vec![25, 0, 11, 0];
-        p32(&mut r, self.wid);
+        p32(&mut r, dest);
         p32(&mut r, 0);
         r.extend_from_slice(&event);
         self.send(&r)
@@ -422,5 +597,74 @@ impl Window {
         e[26..28].copy_from_slice(&y.to_le_bytes());
         e[30] = 1;
         e
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// The CLIPBOARD is one global resource per X server, so clipboard tests must not overlap.
+    static CLIP_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Two separate X clients: one owns the clipboard, the other pastes from it.
+    /// Needs an X server; skipped silently otherwise (`xvfb-run -a cargo test`).
+    #[test]
+    fn clipboard_between_two_clients() {
+        if !Window::display_available() {
+            return;
+        }
+        let _guard = CLIP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let text = "plot x^2;\nsecond line \u{e9}";
+        let done = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let d2 = done.clone();
+        let owner = std::thread::spawn(move || {
+            let mut a = Window::open("owner", 100, 100).unwrap();
+            a.set_clipboard("plot x^2;\nsecond line \u{e9}").unwrap();
+            tx.send(()).unwrap();
+            while !d2.load(Ordering::SeqCst) {
+                let _ = a.next_event(false).unwrap(); // serves SelectionRequests
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        rx.recv().unwrap();
+        let mut b = Window::open("paster", 100, 100).unwrap();
+        assert!(b.request_paste().unwrap().is_none(), "not the owner, answer must arrive asynchronously");
+        let mut got = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Some(Event::Paste(t)) = b.next_event(false).unwrap() {
+                got = Some(t);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done.store(true, Ordering::SeqCst);
+        owner.join().unwrap();
+        assert_eq!(got.as_deref(), Some(text));
+    }
+
+    #[test]
+    fn owner_pastes_its_own_text_immediately_and_loses_ownership_to_another() {
+        if !Window::display_available() {
+            return;
+        }
+        let _guard = CLIP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = Window::open("a", 100, 100).unwrap();
+        a.set_clipboard("mine").unwrap();
+        assert_eq!(a.request_paste().unwrap().as_deref(), Some("mine"));
+        let mut b = Window::open("b", 100, 100).unwrap();
+        b.set_clipboard("theirs").unwrap();
+        // a is told it lost the selection
+        let start = Instant::now();
+        while a.owns_clip && start.elapsed() < Duration::from_secs(3) {
+            let _ = a.next_event(false).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!a.owns_clip);
     }
 }

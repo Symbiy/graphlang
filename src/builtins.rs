@@ -12,7 +12,8 @@ const OTHERS: &[&str] = &[
     "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
     "remove_file", "input", "time", "random", "exit", "type", "assert", "min", "max", "log", "plot",
-    "points", "line", "parametric", "implicit", "view", "title", "size", "grid",
+    "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view",
+    "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
 
 pub fn find(name: &str) -> Option<&'static str> {
@@ -150,6 +151,61 @@ fn sort_key_cmp(a: &Value, b: &Value) -> Res<std::cmp::Ordering> {
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
         _ => Err("sort: values must be all numbers or all strings".into()),
     }
+}
+
+fn format_impl(fmt: &str, args: &[Value]) -> Res<String> {
+    let chars: Vec<char> = fmt.chars().collect();
+    let (mut out, mut i, mut argi) = (String::new(), 0, 0);
+    while i < chars.len() {
+        match chars[i] {
+            '{' => {
+                if chars.get(i + 1) == Some(&'{') {
+                    out.push('{');
+                    i += 2;
+                    continue;
+                }
+                let close = chars[i..].iter().position(|c| *c == '}').ok_or("format: unmatched '{'")? + i;
+                let spec: String = chars[i + 1..close].iter().collect();
+                let arg = args.get(argi).ok_or("format: not enough arguments for the placeholders")?;
+                argi += 1;
+                if spec.is_empty() {
+                    out += &arg.display();
+                } else if let Some(d) = spec.strip_prefix('.') {
+                    let n: usize = d.parse().map_err(|_| format!("format: bad precision '{{{spec}}}'"))?;
+                    out += &format!("{:.*}", n, to_f(arg)?);
+                } else {
+                    return Err(format!("format: unknown placeholder '{{{spec}}}' (use {{}} or {{.N}})"));
+                }
+                i = close + 1;
+            }
+            '}' => {
+                if chars.get(i + 1) == Some(&'}') {
+                    out.push('}');
+                    i += 2;
+                } else {
+                    return Err("format: unmatched '}' (write }} for a literal brace)".into());
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    if argi != args.len() {
+        return Err("format: more arguments than placeholders".into());
+    }
+    Ok(out)
+}
+
+fn pad(a: &[Value], name: &str, left: bool) -> Res<Value> {
+    let s = string(a, 0, name)?;
+    let n = num(a, 1, name)? as usize;
+    let fill = if a.len() > 2 { string(a, 2, name)? } else { " ".to_string() };
+    let fc = fill.chars().next().ok_or(format!("{name}: fill must not be empty"))?;
+    let len = s.chars().count();
+    let padding: String = std::iter::repeat(fc).take(n.saturating_sub(len)).collect();
+    Ok(Value::str(if left { format!("{padding}{s}") } else { format!("{s}{padding}") }))
 }
 
 fn side_effect(it: &Interp, name: &str) -> Res<()> {
@@ -401,6 +457,46 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
             arity(&a, 2, 2, name)?;
             let (s, sep) = (string(&a, 0, name)?, string(&a, 1, name)?);
             Ok(Value::list(s.split(sep.as_str()).map(Value::str).collect()))
+        }
+        "format" => {
+            if a.is_empty() {
+                return Err("format expects a format string".into());
+            }
+            Ok(Value::str(format_impl(&string(&a, 0, name)?, &a[1..])?))
+        }
+        "find" => {
+            arity(&a, 2, 2, name)?;
+            let (s, sub) = (string(&a, 0, name)?, string(&a, 1, name)?);
+            Ok(Num(s.find(&sub).map(|b| s[..b].chars().count() as f64).unwrap_or(-1.0)))
+        }
+        "count" => {
+            arity(&a, 2, 2, name)?;
+            let (s, sub) = (string(&a, 0, name)?, string(&a, 1, name)?);
+            if sub.is_empty() {
+                return Err("count: substring must not be empty".into());
+            }
+            Ok(Num(s.matches(&sub).count() as f64))
+        }
+        "repeat" => {
+            arity(&a, 2, 2, name)?;
+            Ok(Value::str(string(&a, 0, name)?.repeat(num(&a, 1, name)?.max(0.0) as usize)))
+        }
+        "pad_left" | "pad_right" => {
+            arity(&a, 2, 3, name)?;
+            pad(&a, name, name == "pad_left")
+        }
+        "ord" => {
+            let s = string(&a, 0, name)?;
+            s.chars().next().map(|c| Num(c as u32 as f64)).ok_or("ord: empty string".into())
+        }
+        "chr" => {
+            let n = num(&a, 0, name)?;
+            char::from_u32(n as u32).map(|c| Value::str(c.to_string())).ok_or(format!("chr: {n} is not a valid character code"))
+        }
+        "lock_view" => {
+            arity(&a, 1, 1, name)?;
+            it.scene.lock_view = a[0].truthy();
+            Ok(Nil)
         }
         "trim" => Ok(Value::str(string(&a, 0, name)?.trim())),
         "upper" => Ok(Value::str(string(&a, 0, name)?.to_uppercase())),
