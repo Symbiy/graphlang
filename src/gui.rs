@@ -106,6 +106,24 @@ impl State {
         sl.value = v;
     }
 
+    /// Move the editor/graph divider: the window keeps its size, the graph gets the rest.
+    pub fn set_pane(&mut self, new_pane: u32) -> bool {
+        let new_pane = new_pane.clamp(MIN_PANE, self.w.saturating_sub(MIN_GRAPH).max(MIN_PANE));
+        if new_pane == self.pane_w {
+            return false;
+        }
+        if !self.locked {
+            let v = self.tv();
+            let new_gw = self.w - new_pane;
+            let xr = (v.xmax - v.xmin) * new_gw as f64 / self.gw() as f64;
+            self.pane_w = new_pane;
+            self.set_tv(View { xmin: v.xmin, xmax: v.xmin + xr, ymin: v.ymin, ymax: v.ymax });
+        } else {
+            self.pane_w = new_pane;
+        }
+        true
+    }
+
     pub fn handle(&mut self, e: Event) -> Action {
         let pane = self.pane_w as i16;
         match e {
@@ -388,6 +406,10 @@ pub fn run(it: &mut Interp, rerun: Option<Rerun>) -> Result<(), String> {
 // ------------------------------------------------------------------------
 
 pub const PANE_W: u32 = 440;
+const MIN_PANE: u32 = 160;
+const MIN_GRAPH: u32 = 160;
+/// Pixels either side of the divider that grab the mouse.
+const GRAB: i32 = 4;
 const ERR: Color = Color(180, 30, 30);
 const OUT: Color = Color(60, 60, 60);
 const NOTE: Color = Color(30, 90, 160);
@@ -441,6 +463,9 @@ pub struct Session {
     last_tick: Instant,
     /// Slider values by name; they survive edits and re-runs of the program.
     slider_vals: HashMap<String, f64>,
+    pane_drag: bool,
+    /// Scrollbar being dragged: true = vertical.
+    bar_drag: Option<bool>,
 }
 
 impl Session {
@@ -465,6 +490,8 @@ impl Session {
             last_click: None,
             last_tick: Instant::now(),
             slider_vals: HashMap::new(),
+            pane_drag: false,
+            bar_drag: None,
             clipboard_out: None,
             want_paste: false,
             base_dir: PathBuf::new(),
@@ -639,6 +666,44 @@ impl Session {
                     return false;
                 }
             }
+            Event::Button { button: 1, x, press: true, .. } if (*x as i32 - pane).abs() <= GRAB => {
+                self.pane_drag = true;
+                self.repaint = true;
+                return false;
+            }
+            Event::Motion { x, state, .. } if self.pane_drag => {
+                if state & 0x100 == 0 {
+                    self.pane_drag = false;
+                } else {
+                    if self.st.set_pane((*x).max(0) as u32) {
+                        self.need_graph = true;
+                    }
+                    self.repaint = true;
+                    return false;
+                }
+            }
+            Event::Button { button: 1, press: false, .. } if self.pane_drag || self.bar_drag.is_some() => {
+                self.pane_drag = false;
+                self.bar_drag = None;
+                self.repaint = true;
+                return false;
+            }
+            Event::Button { button: 1, x, y, press: true } if (*x as i32) < pane && self.ed.bar_at(*x as i64, *y as i64, pane as usize, self.st.h as usize).is_some() => {
+                let v = self.ed.bar_at(*x as i64, *y as i64, pane as usize, self.st.h as usize).unwrap();
+                self.bar_drag = Some(v);
+                self.ed.drag_bar(v, *x as i64, *y as i64, pane as usize, self.st.h as usize);
+                self.repaint = true;
+                return false;
+            }
+            Event::Motion { x, y, state } if self.bar_drag.is_some() => {
+                if state & 0x100 == 0 {
+                    self.bar_drag = None;
+                } else {
+                    self.ed.drag_bar(self.bar_drag.unwrap(), *x as i64, *y as i64, pane as usize, self.st.h as usize);
+                    self.repaint = true;
+                    return false;
+                }
+            }
             Event::Button { button, x, y, press } if (*x as i32) < pane => {
                 if *press {
                     self.focus = Focus::Editor;
@@ -659,6 +724,8 @@ impl Session {
                         }
                         4 => self.ed.scroll(-3),
                         5 => self.ed.scroll(3),
+                        6 => self.ed.scroll_h(-6),
+                        7 => self.ed.scroll_h(6),
                         _ => {}
                     }
                     self.repaint = true;
@@ -787,6 +854,10 @@ impl Session {
             cv.label(self.st.w as i64 - 27 * 7 - 16, 8, "paused - Space/F6 to resume", Color(255, 255, 255), Color(60, 60, 60));
         }
         draw_sliders(&mut cv, &self.st.sliders, self.st.pane_w as i64, self.st.h);
+        // the divider between editor and graph is a draggable handle
+        let (dx, hot) = (self.st.pane_w as i64, self.pane_drag);
+        cv.fill_rect(dx - 1, 0, 3, self.st.h as i64, if hot { Color(70, 130, 220) } else { Color(190, 190, 186) });
+        cv.fill_rect(dx, self.st.h as i64 / 2 - 14, 1, 28, Color(110, 110, 106));
         let (status, color) = if let Some(n) = &self.note {
             (n.clone(), NOTE)
         } else if let Some(e) = &self.error {
@@ -1162,5 +1233,41 @@ mod tests {
         s.on_event(Event::Key { sym: 'Z' as u32, pressed: true, state: 5 }); // Ctrl+Shift+Z
         s.update();
         assert!(s.ed.text().len() > "plot x;".len());
+    }
+
+    #[test]
+    fn divider_drag_resizes_panes_and_scroll_sticks() {
+        let mut s = Session::new(None, (0..80).map(|i| format!("// line {i}")).collect::<Vec<_>>().join("\n"));
+        s.update();
+        let (w, h) = (s.st.w, s.st.h);
+        let old = s.st.pane_w;
+        s.on_event(Event::Button { button: 1, x: old as i16 + 1, y: 100, press: true });
+        assert!(s.pane_drag);
+        s.on_event(Event::Motion { x: 700, y: 100, state: 0x100 });
+        assert_eq!(s.st.pane_w, 700);
+        assert_eq!(s.st.w, w, "the window keeps its size");
+        s.on_event(Event::Motion { x: 5, y: 100, state: 0x100 });
+        assert_eq!(s.st.pane_w, MIN_PANE, "clamped");
+        s.on_event(Event::Motion { x: 5000, y: 100, state: 0x100 });
+        assert_eq!(s.st.pane_w, w - MIN_GRAPH);
+        s.on_event(Event::Button { button: 1, x: 300, y: 100, press: false });
+        assert!(!s.pane_drag);
+        let f = s.frame();
+        assert_eq!(f.len(), (s.st.w * h) as usize * 4);
+        // wheel scrolling over the editor sticks across frames
+        s.st.set_pane(PANE_W);
+        s.on_event(Event::Button { button: 5, x: 50, y: 50, press: true });
+        s.frame();
+        s.on_event(Event::Button { button: 5, x: 50, y: 50, press: true });
+        s.frame();
+        assert_eq!(s.ed.top, 6);
+        // dragging the vertical scrollbar
+        let pane = s.st.pane_w as i16;
+        s.on_event(Event::Button { button: 1, x: pane - 9, y: 5, press: true });
+        assert_eq!(s.bar_drag, Some(true));
+        s.on_event(Event::Motion { x: pane - 9, y: 5000, state: 0x100 });
+        assert_eq!(s.ed.top, 79);
+        s.on_event(Event::Button { button: 1, x: pane - 9, y: 5000, press: false });
+        assert_eq!(s.bar_drag, None);
     }
 }

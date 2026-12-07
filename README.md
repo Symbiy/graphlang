@@ -96,6 +96,8 @@ write_file("fib.txt", join(table, "\n"));
 |---|---|
 | typing, Enter, Backspace, Delete, Tab, arrows, Home/End, PgUp/PgDn | edit text (Enter auto-indents, `}` dedents) |
 | click in the code pane | place cursor; mouse wheel scrolls the code |
+| mouse wheel over the editor; drag the scrollbars; horizontal wheel | scroll (the view only jumps back to the cursor when the cursor moves) |
+| drag the divider between editor and graph | resize the editor pane (and the graph with it) |
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | undo / redo (typing is grouped word by word; 500 steps) |
 | Ctrl+C / Ctrl+X / Ctrl+V | copy / cut / paste (system clipboard) |
 | click and drag; double-click a word; Shift+arrows/Home/End/PgUp/PgDn; Ctrl+A | select text (typing, Enter, Backspace or Delete replaces/removes it; plain Left/Right collapse it) |

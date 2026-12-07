@@ -8,6 +8,9 @@ pub const LINE_H: usize = FONT_H + 2;
 pub const STATUS_ROWS: usize = 6;
 pub const STATUS_H: usize = STATUS_ROWS * LINE_H + 10;
 const PAD: usize = 6;
+const BAR: i64 = 9;
+/// Gap between the scrollbar and the pane's right edge, where the divider handle lives.
+const BAR_GAP: i64 = 5;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum KeyResult {
@@ -27,6 +30,8 @@ pub struct Editor {
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     group: Option<Group>,
+    /// Cursor position the view was last scrolled to follow; wheel scrolling must not be undone.
+    seen: (usize, usize),
 }
 
 /// Text and cursor at one moment, for undo/redo.
@@ -57,7 +62,7 @@ impl Editor {
         if lines.is_empty() {
             lines.push(Vec::new());
         }
-        Editor { lines, cx: 0, cy: 0, top: 0, left: 0, anchor: None, undo: Vec::new(), redo: Vec::new(), group: None }
+        Editor { lines, cx: 0, cy: 0, top: 0, left: 0, anchor: None, undo: Vec::new(), redo: Vec::new(), group: None, seen: (usize::MAX, 0) }
     }
 
     fn snap(&self) -> Snap {
@@ -122,6 +127,11 @@ impl Editor {
     }
 
     pub fn ensure_visible(&mut self, w: usize, h: usize) {
+        // only follow the cursor when it moved, so scrolling with the wheel or a bar sticks
+        if self.seen == (self.cy, self.cx) {
+            return;
+        }
+        self.seen = (self.cy, self.cx);
         let (rows, cols) = (self.rows_visible(h), self.cols_visible(w));
         if self.cy < self.top {
             self.top = self.cy;
@@ -327,6 +337,70 @@ impl Editor {
     pub fn scroll(&mut self, delta: i32) {
         let max = self.lines.len().saturating_sub(1) as i64;
         self.top = (self.top as i64 + delta as i64).clamp(0, max) as usize;
+    }
+
+    pub fn scroll_h(&mut self, delta: i32) {
+        let max = self.max_line_len().saturating_sub(1) as i64;
+        self.left = (self.left as i64 + delta as i64).clamp(0, max) as usize;
+    }
+
+    fn max_line_len(&self) -> usize {
+        self.lines.iter().map(|l| l.len()).max().unwrap_or(0) + 1
+    }
+
+    fn text_h(h: usize) -> i64 {
+        h.saturating_sub(STATUS_H).max(1) as i64
+    }
+
+    /// Vertical scrollbar thumb (y0, y1), when there is more text than fits.
+    pub fn vthumb(&self, h: usize) -> Option<(i64, i64)> {
+        let (total, rows) = (self.lines.len(), self.rows_visible(h));
+        if total <= rows {
+            return None;
+        }
+        let th = Self::text_h(h);
+        let len = (th * rows as i64 / total as i64).max(24).min(th);
+        let y0 = (th - len) * self.top as i64 / (total as i64 - 1).max(1);
+        Some((y0, y0 + len))
+    }
+
+    /// Horizontal scrollbar thumb (x0, x1) along the text area, when lines are wider than the pane.
+    pub fn hthumb(&self, w: usize) -> Option<(i64, i64)> {
+        let (total, cols) = (self.max_line_len(), self.cols_visible(w));
+        if total <= cols {
+            return None;
+        }
+        let (g, track) = (self.gutter_w() as i64, (w as i64 - self.gutter_w() as i64 - BAR - BAR_GAP).max(1));
+        let len = (track * cols as i64 / total as i64).max(24).min(track);
+        let x0 = g + (track - len) * self.left as i64 / (total as i64 - 1).max(1);
+        Some((x0, x0 + len))
+    }
+
+    /// Which scrollbar is at this pixel of the pane (if any): `Some(true)` vertical, `Some(false)` horizontal.
+    pub fn bar_at(&self, x: i64, y: i64, w: usize, h: usize) -> Option<bool> {
+        let th = Self::text_h(h);
+        if self.vthumb(h).is_some() && x >= w as i64 - BAR - BAR_GAP && x < w as i64 - BAR_GAP && y < th {
+            return Some(true);
+        }
+        if self.hthumb(w).is_some() && y >= th - BAR && y < th && x >= self.gutter_w() as i64 {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Drag a scrollbar so its thumb is centred on the pointer.
+    pub fn drag_bar(&mut self, vertical: bool, x: i64, y: i64, w: usize, h: usize) {
+        if vertical {
+            if let Some((a, b)) = self.vthumb(h) {
+                let (th, len) = (Self::text_h(h), b - a);
+                let f = ((y - len / 2) as f64 / (th - len).max(1) as f64).clamp(0.0, 1.0);
+                self.top = (f * (self.lines.len() - 1) as f64).round() as usize;
+            }
+        } else if let Some((a, b)) = self.hthumb(w) {
+            let (g, track, len) = (self.gutter_w() as i64, (w as i64 - self.gutter_w() as i64 - BAR - BAR_GAP).max(1), b - a);
+            let f = ((x - g - len / 2) as f64 / (track - len).max(1) as f64).clamp(0.0, 1.0);
+            self.left = (f * (self.max_line_len() - 1) as f64).round() as usize;
+        }
     }
 
     fn pos_at(&self, x: i64, y: i64) -> (usize, usize) {
@@ -604,6 +678,16 @@ impl Editor {
                 cv.glyph((PAD + ci * FONT_W) as i64, sy + 5 + (k * LINE_H) as i64, ch, status_color, (0, sy, wi - 1, hi));
             }
         }
+        // scrollbars
+        let th = Self::text_h(h);
+        if let Some((a, b)) = self.vthumb(h) {
+            cv.fill_rect(wi - BAR - BAR_GAP, 0, BAR, th, Color(236, 236, 232));
+            cv.fill_rect(wi - BAR - BAR_GAP + 2, a + 1, BAR - 4, b - a - 2, Color(176, 176, 172));
+        }
+        if let Some((a, b)) = self.hthumb(w) {
+            cv.fill_rect(gut as i64, th - BAR, wi - gut as i64 - BAR - BAR_GAP, BAR, Color(236, 236, 232));
+            cv.fill_rect(a + 1, th - BAR + 2, b - a - 2, BAR - 4, Color(176, 176, 172));
+        }
         cv.fill_rect(wi - 1, 0, 1, hi, Color(200, 200, 196));
     }
 }
@@ -811,5 +895,36 @@ mod tests {
         e.handle_key('b' as u32, false);
         e.undo();
         assert_eq!(e.text(), "a");
+    }
+
+    #[test]
+    fn wheel_scrolling_sticks_and_bars_map_to_scroll() {
+        let text: String = (0..100).map(|i| format!("line {i} {}", "x".repeat(if i == 3 { 200 } else { 5 }))).collect::<Vec<_>>().join("\n");
+        let mut e = Editor::new(&text);
+        let (w, h) = (440, 400);
+        e.ensure_visible(w, h);
+        e.scroll(20);
+        e.ensure_visible(w, h);
+        assert_eq!(e.top, 20, "scrolling is not undone by following the cursor");
+        e.handle_key(0xff54, false); // Down moves the cursor, the view follows it again
+        e.ensure_visible(w, h);
+        assert_eq!(e.top, 1);
+        e.scroll(-5);
+        // vertical bar: dragging to the bottom reaches the last line, to the top returns
+        let (a, b) = e.vthumb(h).expect("bar");
+        assert!(a == 0 && b > a);
+        assert_eq!(e.bar_at(w as i64 - 9, 10, w, h), Some(true));
+        e.drag_bar(true, 0, 10_000, w, h);
+        assert_eq!(e.top, 99);
+        e.drag_bar(true, 0, 0, w, h);
+        assert_eq!(e.top, 0);
+        // horizontal bar and scroll_h
+        assert!(e.hthumb(w).is_some());
+        e.scroll_h(30);
+        assert_eq!(e.left, 30);
+        e.drag_bar(false, 10_000, 0, w, h);
+        assert!(e.left > 100);
+        let short = Editor::new("a\nb");
+        assert!(short.vthumb(h).is_none() && short.hthumb(w).is_none());
     }
 }
