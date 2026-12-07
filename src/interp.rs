@@ -252,6 +252,9 @@ pub struct Interp {
     pub static_items: usize,
     /// Simulation time in seconds (sum of the dt values passed to the step function).
     pub sim_time: f64,
+    /// Sliders declared by `slider(...)`, and the values the window remembers for them.
+    pub sliders: Vec<crate::scene::SliderDef>,
+    pub slider_values: HashMap<String, f64>,
     modules: HashMap<String, Value>,
     importing: Vec<String>,
     depth: usize,
@@ -311,6 +314,8 @@ impl Interp {
             ticker: None,
             static_items: usize::MAX,
             sim_time: 0.0,
+            sliders: Vec::new(),
+            slider_values: HashMap::new(),
             importing: Vec::new(),
             depth: 0,
         }
@@ -879,7 +884,7 @@ mod tests {
         let mut it = scene_of("implicit x^2 = y^x; view(-5, 5, -5, 5);");
         let v = it.scene.view.unwrap();
         let cmds = crate::render::tessellate(&mut it, v, 800, 600);
-        let segs: usize = cmds.iter().map(|c| if let crate::render::Cmd::Segs(s, _) = c { s.len() } else { 0 }).sum();
+        let segs: usize = cmds.iter().map(|c| if let crate::render::Prim::Segs { segs: s, .. } = c { s.len() } else { 0 }).sum();
         assert!(segs > 100, "expected a drawn curve, got {segs} segments");
     }
 
@@ -893,7 +898,7 @@ mod tests {
         let mut it = it;
         let v = crate::scene::View { xmin: -1.0, xmax: 1.0, ymin: -5.0, ymax: 5.0 };
         let cmds = crate::render::tessellate(&mut it, v, 100, 100);
-        let ends: Vec<f64> = cmds.iter().filter_map(|c| if let crate::render::Cmd::Poly(p, _) = c { Some(p.last().unwrap().1) } else { None }).collect();
+        let ends: Vec<f64> = cmds.iter().filter_map(|c| if let crate::render::Prim::Line { pts: p, .. } = c { Some(crate::render::Map::new(v, 100.0, 100.0, false, false).wy(p.last().unwrap().1)) } else { None }).collect();
         assert_eq!(ends.len(), 4);
         for (i, e) in ends.iter().enumerate() {
             assert!((e - (i as f64 + 1.0)).abs() < 1e-9, "curve {i} ends at {e}");
@@ -906,7 +911,7 @@ mod tests {
         let mut it = scene_of("plot [x, 2*x];");
         assert_eq!(it.scene.items.len(), 1);
         let cmds = crate::render::tessellate(&mut it, v, 100, 100);
-        assert_eq!(cmds.iter().filter(|c| matches!(c, crate::render::Cmd::Poly(..))).count(), 2);
+        assert_eq!(cmds.iter().filter(|c| matches!(c, crate::render::Prim::Line { .. })).count(), 2);
     }
 }
 
@@ -941,5 +946,165 @@ mod ticker_tests {
         it.run("ticker(fn(dt) { stop_ticker(); }, 10);").unwrap();
         it.tick(0.1).unwrap();
         assert!(it.ticker.is_none());
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+    use crate::render::{layout, paint, Prim};
+    use crate::scene::{Color, Item, View};
+
+    fn run(src: &str) -> Interp {
+        let mut it = Interp::new();
+        it.run(src).unwrap();
+        it
+    }
+    fn pixel(cv: &crate::render::Canvas, x: usize, y: usize) -> (u8, u8, u8) {
+        let i = (y * cv.w + x) * 3;
+        (cv.px[i], cv.px[i + 1], cv.px[i + 2])
+    }
+    const V: View = View { xmin: -5.0, xmax: 5.0, ymin: -5.0, ymax: 5.0 };
+
+    #[test]
+    fn plot_statement_takes_color_width_alpha() {
+        let it = run("plot sin(x), \"red\", 4, 0.5; plot x, rgb(10, 20, 30); plot x^2, {color: \"#00ff00\", width: 3};");
+        let st: Vec<_> = it.scene.items.iter().map(|i| if let Item::Func { style, .. } = i { *style } else { panic!() }).collect();
+        assert_eq!(st.len(), 3);
+        assert_eq!((st[0].color, st[0].width, st[0].alpha), (Some(Color(199, 68, 64)), Some(4.0), 0.5));
+        assert_eq!(st[1].color, Some(Color(10, 20, 30)));
+        assert_eq!((st[2].color, st[2].width), (Some(Color(0, 255, 0)), Some(3.0)));
+        // two plots in one statement are still two plots (a number after a function is a function)
+        assert_eq!(run("plot x, 2*x;").scene.items.len(), 2);
+        assert_eq!(run("plot x, \"red\", 2, 2*x;").scene.items.len(), 2);
+    }
+
+    #[test]
+    fn rgba_hsl_and_hex_variants() {
+        let mut it = Interp::new();
+        assert_eq!(it.run_repl("rgb(255, 128, 0)").unwrap().unwrap().display(), "#ff8000");
+        assert_eq!(it.run_repl("rgba(1, 2, 3, 0.25)").unwrap().unwrap().display(), "rgba(1,2,3,0.25)");
+        assert_eq!(it.run_repl("hsl(0, 1, 0.5)").unwrap().unwrap().display(), "#ff0000");
+        assert_eq!(Color::parse_alpha("#f80"), Some((Color(255, 136, 0), None)));
+        let (c, a) = Color::parse_alpha("#ff000080").unwrap();
+        assert_eq!(c, Color(255, 0, 0));
+        assert!((a.unwrap() - 128.0 / 255.0).abs() < 1e-9);
+        let it = run("plot x, rgba(0, 0, 255, 0.4);");
+        if let Item::Func { style, .. } = &it.scene.items[0] {
+            assert_eq!((style.color, style.alpha), (Some(Color(0, 0, 255)), 0.4));
+        }
+        assert!(Interp::new().run("plot x, \"nonsense\";").is_err());
+    }
+
+    #[test]
+    fn inequality_fills_region_and_later_fills_are_on_top() {
+        let mut it = run("x < 2, \"red\", 1; y > 0 && x > -1, \"blue\", 1; background(\"white\");");
+        assert_eq!(it.scene.items.len(), 2);
+        assert!(matches!(it.scene.items[0], Item::Region { .. }));
+        let cv = paint(&layout(&mut it, V, 100, 100));
+        // world (0,-3): only x<2 -> red.  (0,3): both -> blue (written later, on top)
+        assert_eq!(pixel(&cv, 50, 80), (199, 68, 64));
+        assert_eq!(pixel(&cv, 50, 20), (45, 112, 179));
+        // world (4,-3): neither -> background
+        assert_eq!(pixel(&cv, 85, 85), (255, 255, 255));
+        // chained comparison + opacity blends with what is below
+        let mut it = run("-1 < x < 1, \"black\", 0.5;");
+        let cv = paint(&layout(&mut it, V, 100, 100));
+        let c = pixel(&cv, 55, 75);
+        assert!(c.0 > 100 && c.0 < 160, "half-transparent black over white, got {c:?}");
+        assert_eq!(pixel(&cv, 85, 75), (255, 255, 255));
+    }
+
+    #[test]
+    fn regions_work_with_slow_conditions_and_the_keyword_forms() {
+        let mut it = run("fn inside(x, y) { return x*x + y*y < 9; } region(inside, \"green\", 1); not x > 0 and y > 0, \"gray\", 0.5;");
+        assert_eq!(it.scene.items.len(), 2);
+        let cv = paint(&layout(&mut it, V, 100, 100));
+        assert_eq!(pixel(&cv, 50, 60), (56, 140, 70));
+    }
+
+    #[test]
+    fn background_grid_modes_ticks_and_text() {
+        let mut it = run("background(\"black\"); grid(\"none\"); axes(false);");
+        let cv = paint(&layout(&mut it, V, 60, 60));
+        assert!(cv.px.iter().all(|b| *b == 0), "black background, nothing else");
+        let mut it = run("grid(\"polar\");");
+        let n = layout(&mut it, V, 200, 200).prims.iter().filter(|p| matches!(p, Prim::Line { .. })).count();
+        assert!(n >= 5, "polar rings are drawn ({n})");
+        assert!(matches!(layout(&mut run("grid(\"log\");"), View { xmin: 1.0, xmax: 1000.0, ymin: 1.0, ymax: 1000.0 }, 200, 200).prims[0], Prim::Segs { .. }));
+        // ticks(false) removes the labels, ticks("y", false) only the y ones
+        let texts = |src: &str| layout(&mut run(src), V, 300, 300).prims.iter().filter(|p| matches!(p, Prim::Text { .. })).count();
+        let all = texts("plot x;");
+        assert!(all > 4);
+        assert_eq!(texts("ticks(false);"), 0);
+        assert!(texts("ticks(\"y\", false);") < all && texts("ticks(\"y\", false);") > 0);
+        // text and hud become Text prims; world text moves with the view, hud does not
+        let mut it = run("text(1, 2, \"hi\", 20, \"red\"); hud(10, 10, \"hud\", {size: 16, anchor: \"left\"});");
+        let p = layout(&mut it, V, 100, 100).prims;
+        let texts: Vec<_> = p.iter().filter_map(|p| if let Prim::Text { s, x, y, .. } = p { Some((s.clone(), *x, *y)) } else { None }).collect();
+        assert!(texts.iter().any(|(s, x, y)| s == "hi" && (*x - 60.0).abs() < 1e-9 && (*y - 30.0).abs() < 1e-9));
+        assert!(texts.iter().any(|(s, x, _)| s == "hud" && *x == 10.0));
+        assert!(Interp::new().run("grid(\"bogus\");").is_err());
+        assert!(Interp::new().run("text(0, 0, \"a\", -3);").is_err());
+    }
+
+    #[test]
+    fn text_is_drawn_and_log_axes_map_decades_evenly() {
+        let mut it = run("axes(false); grid(false); text(0, 0, \"HELLO\", 28, \"red\", \"center\");");
+        let cv = paint(&layout(&mut it, V, 200, 200));
+        let reds = cv.px.chunks(3).filter(|p| p[0] > 150 && p[1] < 120).count();
+        assert!(reds > 60, "text pixels drawn ({reds})");
+        let m = crate::render::Map::new(View { xmin: 1.0, xmax: 1000.0, ymin: 1.0, ymax: 1000.0 }, 300.0, 300.0, true, true);
+        assert!((m.px(10.0) - 100.0).abs() < 1e-9 && (m.px(100.0) - 200.0).abs() < 1e-9);
+        assert!((m.wx(m.px(37.0)) - 37.0).abs() < 1e-9);
+        // a power law is a straight line on log-log axes
+        let mut it = run("grid(\"log\"); view(1, 1000, 1, 1000000); plot x^2;");
+        let v = it.scene.view.unwrap();
+        let p = layout(&mut it, v, 300, 300).prims;
+        let line = p.iter().find_map(|p| if let Prim::Line { pts, .. } = p { Some(pts.clone()) } else { None }).unwrap();
+        let (a, b, c) = (line[10], line[line.len() / 2], line[line.len() - 10]);
+        let slope = |p: (f64, f64), q: (f64, f64)| (q.1 - p.1) / (q.0 - p.0);
+        assert!((slope(a, b) - slope(b, c)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sliders_define_variables_and_remember_values() {
+        let mut it = Interp::new();
+        it.run("let a = slider(0, 10, 2.5); let b = slider(\"b\", -1, 1); slider(\"c\", 0, 100, 50, 5);").unwrap();
+        assert_eq!(it.sliders.len(), 3);
+        assert_eq!(it.sliders[0].name, "a");
+        assert_eq!(it.globals.get("a").map(|v| v.display()), Some("2.5".into()));
+        assert_eq!(it.globals.get("b").map(|v| v.display()), Some("-1".into()));
+        assert_eq!(it.globals.get("c").map(|v| v.display()), Some("50".into()));
+        // remembered values win over defaults, are clamped and snapped to the step
+        let mut it = Interp::new();
+        it.slider_values.insert("a".into(), 99.0);
+        it.slider_values.insert("c".into(), 37.0);
+        it.run("let a = slider(0, 10, 2.5); slider(\"c\", 0, 100, 50, 5); plot a*x + c;").unwrap();
+        assert_eq!(it.globals.get("a").map(|v| v.display()), Some("10".into()));
+        assert_eq!(it.globals.get("c").map(|v| v.display()), Some("35".into()));
+        assert!(Interp::new().run("slider(\"a\", 5, 1);").is_err());
+    }
+
+    #[test]
+    fn keypad_keys_type_characters() {
+        use crate::x11::kp_to_ascii;
+        assert_eq!(kp_to_ascii(0xffaa), '*' as u32);
+        assert_eq!(kp_to_ascii(0xffab), '+' as u32);
+        assert_eq!(kp_to_ascii(0xffad), '-' as u32);
+        assert_eq!(kp_to_ascii(0xffaf), '/' as u32);
+        assert_eq!(kp_to_ascii(0xffb7), '7' as u32);
+        assert_eq!(kp_to_ascii(0xff0d), 0xff0d);
+    }
+
+    #[test]
+    fn scoping_rules() {
+        // functions assign to the nearest enclosing variable; let creates a new local
+        let mut it = Interp::new();
+        it.run("let g = 1; fn bump() { g += 1; } bump(); bump(); fn shadow() { let g = 100; g += 1; return g; } let s = shadow(); if true { let g = 50; } let t = 0; for i in range(3) { t += i; }").unwrap();
+        let get = |n: &str| it.globals.get(n).unwrap().display();
+        assert_eq!(get("g"), "3");
+        assert_eq!(get("s"), "101");
+        assert_eq!(get("t"), "3");
     }
 }

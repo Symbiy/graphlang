@@ -1,20 +1,89 @@
-//! Sampling ("tessellation") of the scene into world-space geometry, plus
-//! SVG and PNG backends. A future window/GPU frontend reuses `tessellate`.
+//! Layout of the scene into pixel-space primitives (`layout`), plus the SVG and PNG/window
+//! backends that draw them. Everything (grid, axes, labels, curves, fills, text) goes through
+//! the same `Plan`, so the backends only have to know how to draw a handful of primitives.
 use crate::fast::par_map;
 use crate::interp::Interp;
 use crate::scene::*;
 
-pub enum Cmd {
-    Poly(Vec<(f64, f64)>, Color),
-    Dots(Vec<(f64, f64)>, Color),
-    Segs(Vec<[(f64, f64); 2]>, Color),
+/// A drawable thing in pixel coordinates (origin top-left, y down).
+pub enum Prim {
+    Line { pts: Vec<(f64, f64)>, color: Color, width: f64, alpha: f64 },
+    Segs { segs: Vec<[(f64, f64); 2]>, color: Color, width: f64, alpha: f64 },
+    Dots { pts: Vec<(f64, f64)>, color: Color, r: f64, alpha: f64 },
+    /// One byte per pixel (`w * h`), non-zero where the region is filled.
+    Fill { mask: Vec<u8>, color: Color, alpha: f64 },
+    /// `(x, y)` is the vertical centre of the text; `anchor` says what `x` refers to.
+    Text { x: f64, y: f64, s: String, size: f64, color: Color, alpha: f64, anchor: Anchor },
+}
+
+pub struct Plan {
+    pub w: usize,
+    pub h: usize,
+    pub bg: Color,
+    pub prims: Vec<Prim>,
+}
+
+/// World <-> pixel mapping, with optional logarithmic axes.
+#[derive(Clone, Copy, Debug)]
+pub struct Map {
+    pub view: View,
+    pub w: f64,
+    pub h: f64,
+    pub xlog: bool,
+    pub ylog: bool,
+}
+
+impl Map {
+    pub fn new(mut view: View, w: f64, h: f64, xlog: bool, ylog: bool) -> Map {
+        let fix = |lo: &mut f64, hi: &mut f64| {
+            if *lo <= 0.0 {
+                *lo = if *hi > 0.0 { *hi * 1e-6 } else { 1e-6 };
+            }
+            if *hi <= *lo {
+                *hi = *lo * 10.0;
+            }
+        };
+        if xlog {
+            fix(&mut view.xmin, &mut view.xmax);
+        }
+        if ylog {
+            fix(&mut view.ymin, &mut view.ymax);
+        }
+        Map { view, w, h, xlog, ylog }
+    }
+    fn xr(&self) -> (f64, f64) {
+        if self.xlog { (self.view.xmin.ln(), self.view.xmax.ln()) } else { (self.view.xmin, self.view.xmax) }
+    }
+    fn yr(&self) -> (f64, f64) {
+        if self.ylog { (self.view.ymin.ln(), self.view.ymax.ln()) } else { (self.view.ymin, self.view.ymax) }
+    }
+    pub fn px(&self, x: f64) -> f64 {
+        let (a, b) = self.xr();
+        ((if self.xlog { x.ln() } else { x }) - a) / (b - a) * self.w
+    }
+    pub fn py(&self, y: f64) -> f64 {
+        let (a, b) = self.yr();
+        (b - (if self.ylog { y.ln() } else { y })) / (b - a) * self.h
+    }
+    pub fn wx(&self, u: f64) -> f64 {
+        let (a, b) = self.xr();
+        let v = a + u / self.w * (b - a);
+        if self.xlog { v.exp() } else { v }
+    }
+    pub fn wy(&self, v: f64) -> f64 {
+        let (a, b) = self.yr();
+        let t = b - v / self.h * (b - a);
+        if self.ylog { t.exp() } else { t }
+    }
 }
 
 pub fn default_view(scene: &Scene) -> View {
     scene.view.unwrap_or_else(|| {
         let half_x = 10.0;
         let half_y = half_x * scene.height as f64 / scene.width as f64;
-        View { xmin: -half_x, xmax: half_x, ymin: -half_y, ymax: half_y }
+        let (xmin, xmax) = if scene.xlog { (0.1, 100.0) } else { (-half_x, half_x) };
+        let (ymin, ymax) = if scene.ylog { (0.1, 100.0) } else { (-half_y, half_y) };
+        View { xmin, xmax, ymin, ymax }
     })
 }
 
@@ -84,60 +153,70 @@ fn split_runs(pts: impl Iterator<Item = (f64, f64)>, max_jump: f64) -> Vec<Vec<(
     runs
 }
 
-pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Cmd> {
+/// Sample every item of the scene into pixel-space primitives, in drawing order.
+pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Prim> {
     let items = std::mem::take(&mut it.scene.items);
-    let mut cmds = Vec::new();
-    let (xs, ys) = (view.xmax - view.xmin, view.ymax - view.ymin);
+    let map = Map::new(view, w as f64, h as f64, it.scene.xlog, it.scene.ylog);
+    let dark_bg = it.scene.background.is_dark();
+    let mut out = Vec::new();
+    let (wf, hf) = (w as f64, h as f64);
+    let jump = 8.0 * wf.max(hf);
     for (k, item) in items.iter().enumerate() {
-        let pick = |c: &Option<Color>| c.unwrap_or(PALETTE[k % PALETTE.len()]);
+        let pick = |st: &Style, j: usize| {
+            let c = st.color.unwrap_or(PALETTE[(k + j) % PALETTE.len()]);
+            if st.color.is_none() && dark_bg && c == Color(0, 0, 0) { Color(255, 255, 255) } else { c }
+        };
         match item {
-            Item::Func { f, color } => {
+            Item::Func { f, style } => {
                 let n = (w as usize * 2).max(64);
-                let dx = xs / (n - 1) as f64;
-                let x0 = view.xmin;
+                let u = |i: usize| i as f64 / (n - 1) as f64 * wf;
                 let series = match f {
-                    Callable::Fast(_) => vec![sample1(it, f, n, |i| x0 + dx * i as f64)],
-                    Callable::Slow(v) => sample_multi(it, v, n, |i| x0 + dx * i as f64),
+                    Callable::Fast(_) => vec![sample1(it, f, n, |i| map.wx(u(i)))],
+                    Callable::Slow(v) => sample_multi(it, v, n, |i| map.wx(u(i))),
                 };
                 for (j, vals) in series.iter().enumerate() {
-                    let col = color.unwrap_or(PALETTE[(k + j) % PALETTE.len()]);
-                    let pts = vals.iter().enumerate().map(|(i, y)| (x0 + dx * i as f64, *y));
-                    for run in split_runs(pts, 8.0 * ys.max(xs)) {
-                        cmds.push(Cmd::Poly(run, col));
+                    let pts = vals.iter().enumerate().map(|(i, y)| (u(i), map.py(*y)));
+                    for run in split_runs(pts, jump) {
+                        out.push(Prim::Line { pts: run, color: pick(style, j), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
                     }
                 }
             }
-            Item::Param { fx, fy, t0, t1, color } => {
+            Item::Param { fx, fy, t0, t1, style } => {
                 let n = 4000usize;
                 let dt = (t1 - t0) / (n - 1) as f64;
                 let t0 = *t0;
                 let px = sample1(it, fx, n, |i| t0 + dt * i as f64);
                 let py = sample1(it, fy, n, |i| t0 + dt * i as f64);
-                let pts = px.iter().zip(py.iter()).map(|(a, b)| (*a, *b));
-                for run in split_runs(pts, 8.0 * ys.max(xs)) {
-                    cmds.push(Cmd::Poly(run, pick(color)));
+                let pts = px.iter().zip(py.iter()).map(|(a, b)| (map.px(*a), map.py(*b)));
+                for run in split_runs(pts, jump) {
+                    out.push(Prim::Line { pts: run, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
                 }
             }
-            Item::Points { pts, color } => cmds.push(Cmd::Dots(pts.clone(), pick(color))),
-            Item::Segment { a, b, color } => cmds.push(Cmd::Poly(vec![*a, *b], pick(color))),
-            Item::Implicit { f, color } => {
+            Item::Points { pts, style } => {
+                let r = style.width.map(|w| w * 1.8).unwrap_or(DOT_R);
+                out.push(Prim::Dots { pts: pts.iter().map(|p| (map.px(p.0), map.py(p.1))).collect(), color: pick(style, 0), r, alpha: style.alpha });
+            }
+            Item::Segment { a, b, style } => {
+                let pts = vec![(map.px(a.0), map.py(a.1)), (map.px(b.0), map.py(b.1))];
+                out.push(Prim::Line { pts, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
+            }
+            Item::Implicit { f, style } => {
                 let gx = ((w / 4) as usize).max(8);
                 let gy = ((h / 4) as usize).max(8);
-                let (cw, ch) = (xs / gx as f64, ys / gy as f64);
-                let (x0, y0) = (view.xmin, view.ymin);
+                let (cw, ch) = (wf / gx as f64, hf / gy as f64);
                 let vals: Vec<f64> = match f {
                     Callable::Fast(p) => par_map((gx + 1) * (gy + 1), |i| {
                         let (r, c) = (i / (gx + 1), i % (gx + 1));
-                        p.eval(&[x0 + c as f64 * cw, y0 + r as f64 * ch])
+                        p.eval(&[map.wx(c as f64 * cw), map.wy(r as f64 * ch)])
                     }),
                     Callable::Slow(v) => {
-                        let mut out = Vec::with_capacity((gx + 1) * (gy + 1));
+                        let mut o = Vec::with_capacity((gx + 1) * (gy + 1));
                         for r in 0..=gy {
                             for c in 0..=gx {
-                                out.push(it.call_f64(v, &[x0 + c as f64 * cw, y0 + r as f64 * ch]));
+                                o.push(it.call_f64(v, &[map.wx(c as f64 * cw), map.wy(r as f64 * ch)]));
                             }
                         }
-                        out
+                        o
                     }
                 };
                 let at = |r: usize, c: usize| vals[r * (gx + 1) + c];
@@ -145,7 +224,6 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Cmd> {
                 for r in 0..gy {
                     for c in 0..gx {
                         let corners = [(r, c), (r, c + 1), (r + 1, c + 1), (r + 1, c)];
-                        // edges: bottom, right, top, left
                         let mut pts: [Option<(f64, f64)>; 4] = [None; 4];
                         for e in 0..4 {
                             let (ra, ca) = corners[e];
@@ -153,13 +231,12 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Cmd> {
                             let (va, vb) = (at(ra, ca), at(rb, cb));
                             if va.is_finite() && vb.is_finite() && (va < 0.0) != (vb < 0.0) {
                                 let t = va / (va - vb);
-                                let pa = (x0 + ca as f64 * cw, y0 + ra as f64 * ch);
-                                let pb = (x0 + cb as f64 * cw, y0 + rb as f64 * ch);
+                                let pa = (ca as f64 * cw, ra as f64 * ch);
+                                let pb = (cb as f64 * cw, rb as f64 * ch);
                                 pts[e] = Some((pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t));
                             }
                         }
-                        let found: Vec<(usize, (f64, f64))> =
-                            pts.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))).collect();
+                        let found: Vec<(usize, (f64, f64))> = pts.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))).collect();
                         match found.len() {
                             2 => segs.push([found[0].1, found[1].1]),
                             4 => {
@@ -170,12 +247,54 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Cmd> {
                         }
                     }
                 }
-                cmds.push(Cmd::Segs(segs, pick(color)));
+                out.push(Prim::Segs { segs, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
+            }
+            Item::Region { f, style } => {
+                let (wi, hi) = (w as usize, h as usize);
+                let truthy = |v: f64| v != 0.0 && !v.is_nan();
+                let mask: Vec<u8> = match f {
+                    Callable::Fast(p) => par_map(wi * hi, |i| {
+                        let (r, c) = (i / wi, i % wi);
+                        truthy(p.eval(&[map.wx(c as f64 + 0.5), map.wy(r as f64 + 0.5)])) as u8 as f64
+                    })
+                    .into_iter()
+                    .map(|v| v as u8)
+                    .collect(),
+                    Callable::Slow(v) => {
+                        // interpreted conditions are sampled on a coarser grid (4x4 pixel blocks)
+                        const B: usize = 4;
+                        let mut m = vec![0u8; wi * hi];
+                        for by in (0..hi).step_by(B) {
+                            for bx in (0..wi).step_by(B) {
+                                let val = it.call_f64(v, &[map.wx(bx as f64 + B as f64 / 2.0), map.wy(by as f64 + B as f64 / 2.0)]);
+                                if truthy(val) {
+                                    for y in by..(by + B).min(hi) {
+                                        for x in bx..(bx + B).min(wi) {
+                                            m[y * wi + x] = 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        m
+                    }
+                };
+                out.push(Prim::Fill { mask, color: pick(style, 0), alpha: style.alpha });
+            }
+            Item::Text { x, y, s, size, color, alpha, anchor, screen } => {
+                let (px, py) = if *screen {
+                    (if *x < 0.0 { wf + x } else { *x }, if *y < 0.0 { hf + y - size / 2.0 } else { y + size / 2.0 })
+                } else {
+                    (map.px(*x), map.py(*y))
+                };
+                if px.is_finite() && py.is_finite() {
+                    out.push(Prim::Text { x: px, y: py, s: s.clone(), size: *size, color: color.unwrap_or(if dark_bg { Color(255, 255, 255) } else { Color(0, 0, 0) }), alpha: *alpha, anchor: *anchor });
+                }
             }
         }
     }
     it.scene.items = items;
-    cmds
+    out
 }
 
 pub fn nice_step(range: f64) -> f64 {
@@ -207,66 +326,226 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+
+const TICK_SIZE: f64 = 14.0;
+
+/// Tick values on a logarithmic axis: (value, is_decade, gets_label).
+fn log_ticks(lo: f64, hi: f64) -> Vec<(f64, bool, bool)> {
+    if !(lo > 0.0 && hi > lo) {
+        return Vec::new();
+    }
+    let span = (hi / lo).log10();
+    let (k0, k1) = (lo.log10().floor() as i32, hi.log10().ceil() as i32);
+    if k1 - k0 > 300 {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    for k in k0..=k1 {
+        let d = 10f64.powi(k);
+        for m in 1..=9 {
+            let x = m as f64 * d;
+            if x < lo * (1.0 - 1e-12) || x > hi * (1.0 + 1e-12) {
+                continue;
+            }
+            if m > 1 && span > 6.0 {
+                continue;
+            }
+            v.push((x, m == 1, m == 1 || (span <= 2.0 && (m == 2 || m == 5))));
+        }
+    }
+    v
+}
+
+fn fmt_log(v: f64) -> String {
+    let k = v.log10().round() as i32;
+    let m = v / 10f64.powi(k);
+    if (m - 1.0).abs() < 1e-9 && !(-3..=5).contains(&k) {
+        return format!("1e{k}");
+    }
+    if v >= 1.0 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{:.*}", (-(v.log10().floor())) as usize, v)
+    }
+}
+
+/// Build everything that is drawn for `view` at `w` x `h` pixels, back to front.
+pub fn layout(it: &mut Interp, view: View, w: u32, h: u32) -> Plan {
+    let sc = &it.scene;
+    let (grid, show_x, show_y, show_axes, bg) = (sc.grid, sc.show_xticks, sc.show_yticks, sc.show_axes, sc.background);
+    let map = Map::new(view, w as f64, h as f64, sc.xlog, sc.ylog);
+    let view = map.view;
+    let (wf, hf) = (w as f64, h as f64);
+    let ink = if bg.is_dark() { Color(255, 255, 255) } else { Color(0, 0, 0) };
+    let grid_c = bg.mix(ink, 0.11);
+    let minor_c = bg.mix(ink, 0.055);
+    let axis_c = bg.mix(ink, 0.67);
+    let label_c = bg.mix(ink, 0.73);
+    let mut prims = Vec::new();
+    let mut lines = |segs: Vec<[(f64, f64); 2]>, color: Color, width: f64, prims: &mut Vec<Prim>| {
+        if !segs.is_empty() {
+            prims.push(Prim::Segs { segs, color, width, alpha: 1.0 });
+        }
+    };
+    let polar = grid == GridKind::Polar && !map.xlog && !map.ylog;
+    let (sx, sy) = (nice_step(view.xmax - view.xmin), nice_step(view.ymax - view.ymin));
+    // x / y tick positions with labels: (value, label)
+    let mut xt: Vec<(f64, String)> = Vec::new();
+    let mut yt: Vec<(f64, String)> = Vec::new();
+    if map.xlog {
+        let t = log_ticks(view.xmin, view.xmax);
+        if grid != GridKind::None {
+            let major: Vec<_> = t.iter().filter(|v| v.1).map(|v| [(map.px(v.0), 0.0), (map.px(v.0), hf)]).collect();
+            let minor: Vec<_> = t.iter().filter(|v| !v.1).map(|v| [(map.px(v.0), 0.0), (map.px(v.0), hf)]).collect();
+            lines(minor, minor_c, 1.0, &mut prims);
+            lines(major, grid_c, 1.0, &mut prims);
+        }
+        xt = t.iter().filter(|v| v.2).map(|v| (v.0, fmt_log(v.0))).collect();
+    } else {
+        let t = ticks(view.xmin, view.xmax, sx);
+        if grid == GridKind::Cartesian {
+            lines(t.iter().map(|x| [(map.px(*x), 0.0), (map.px(*x), hf)]).collect(), grid_c, 1.0, &mut prims);
+        }
+        xt = t.iter().filter(|x| x.abs() > sx * 0.01).map(|x| (*x, fmt_tick(*x, sx))).collect();
+    }
+    if map.ylog {
+        let t = log_ticks(view.ymin, view.ymax);
+        if grid != GridKind::None {
+            let major: Vec<_> = t.iter().filter(|v| v.1).map(|v| [(0.0, map.py(v.0)), (wf, map.py(v.0))]).collect();
+            let minor: Vec<_> = t.iter().filter(|v| !v.1).map(|v| [(0.0, map.py(v.0)), (wf, map.py(v.0))]).collect();
+            lines(minor, minor_c, 1.0, &mut prims);
+            lines(major, grid_c, 1.0, &mut prims);
+        }
+        yt = t.iter().filter(|v| v.2).map(|v| (v.0, fmt_log(v.0))).collect();
+    } else {
+        let t = ticks(view.ymin, view.ymax, sy);
+        if grid == GridKind::Cartesian {
+            lines(t.iter().map(|y| [(0.0, map.py(*y)), (wf, map.py(*y))]).collect(), grid_c, 1.0, &mut prims);
+        }
+        yt = t.iter().filter(|y| y.abs() > sy * 0.01).map(|y| (*y, fmt_tick(*y, sy))).collect();
+    }
+    if polar {
+        // rings around the origin and rays every 15 degrees
+        let far = [(view.xmin, view.ymin), (view.xmin, view.ymax), (view.xmax, view.ymin), (view.xmax, view.ymax)]
+            .iter()
+            .map(|(x, y)| (x * x + y * y).sqrt())
+            .fold(0.0, f64::max);
+        let step = nice_step(far * 1.4);
+        let rings = ((far / step).ceil() as usize).min(200);
+        for k in 1..=rings {
+            let r = k as f64 * step;
+            let pts: Vec<(f64, f64)> = (0..=180).map(|i| {
+                let a = i as f64 / 180.0 * std::f64::consts::TAU;
+                (map.px(r * a.cos()), map.py(r * a.sin()))
+            }).collect();
+            prims.push(Prim::Line { pts, color: grid_c, width: 1.0, alpha: 1.0 });
+        }
+        let rays: Vec<[(f64, f64); 2]> = (0..24).map(|i| {
+            let a = i as f64 * std::f64::consts::TAU / 24.0;
+            [(map.px(0.0), map.py(0.0)), (map.px(far * a.cos()), map.py(far * a.sin()))]
+        }).collect();
+        lines(rays, grid_c, 1.0, &mut prims);
+        xt = (1..=rings).map(|k| (k as f64 * step, fmt_tick(k as f64 * step, step))).collect();
+        yt = Vec::new();
+    }
+    // axes cross at the origin; on a log axis they sit on the left / bottom edge
+    let ox = if map.xlog { 0.0 } else { map.px(0.0) };
+    let oy = if map.ylog { hf } else { map.py(0.0) };
+    if show_axes {
+        lines(vec![[(ox, 0.0), (ox, hf)], [(0.0, oy), (wf, oy)]], axis_c, 1.5, &mut prims);
+    }
+    prims.extend(tessellate(it, view, w, h));
+    if show_axes {
+        let ay = oy.clamp(0.0, hf - 1.0);
+        let ax = ox.clamp(0.0, wf - 1.0);
+        if show_x {
+            for (v, t) in &xt {
+                let y = (ay + 13.0).min(hf - 9.0);
+                prims.push(Prim::Text { x: map.px(*v), y, s: t.clone(), size: TICK_SIZE, color: label_c, alpha: 1.0, anchor: Anchor::Center });
+            }
+        }
+        if show_y {
+            for (v, t) in &yt {
+                let right = ax > wf - 60.0;
+                prims.push(Prim::Text {
+                    x: if right { ax - 5.0 } else { ax + 5.0 },
+                    y: map.py(*v),
+                    s: t.clone(),
+                    size: TICK_SIZE,
+                    color: label_c,
+                    alpha: 1.0,
+                    anchor: if right { Anchor::Right } else { Anchor::Left },
+                });
+            }
+        }
+    }
+    Plan { w: w as usize, h: h as usize, bg, prims }
+}
+
 pub fn render_svg(it: &mut Interp) -> String {
     let (w, h) = (it.scene.width, it.scene.height);
     let view = default_view(&it.scene);
-    let cmds = tessellate(it, view, w, h);
-    let (wf, hf) = (w as f64, h as f64);
-    let px = |x: f64| ((x - view.xmin) / (view.xmax - view.xmin) * wf).clamp(-1e6, 1e6);
-    let py = |y: f64| ((view.ymax - y) / (view.ymax - view.ymin) * hf).clamp(-1e6, 1e6);
+    let plan = layout(it, view, w, h);
     let mut s = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"sans-serif\" font-size=\"11\">\n<rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"monospace\">\n<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>\n",
+        plan.bg.hex()
     );
-    let (sx, sy) = (nice_step(view.xmax - view.xmin), nice_step(view.ymax - view.ymin));
-    let (ax, ay) = (px(0.0).clamp(0.0, wf), py(0.0).clamp(0.0, hf));
-    if it.scene.grid {
-        for x in ticks(view.xmin, view.xmax, sx) {
-            s += &format!("<line x1=\"{0:.2}\" y1=\"0\" x2=\"{0:.2}\" y2=\"{h}\" stroke=\"#e3e3e3\"/>\n", px(x));
-        }
-        for y in ticks(view.ymin, view.ymax, sy) {
-            s += &format!("<line x1=\"0\" y1=\"{0:.2}\" x2=\"{w}\" y2=\"{0:.2}\" stroke=\"#e3e3e3\"/>\n", py(y));
-        }
-    }
-    s += &format!("<line x1=\"{ax:.2}\" y1=\"0\" x2=\"{ax:.2}\" y2=\"{h}\" stroke=\"#555\" stroke-width=\"1.5\"/>\n");
-    s += &format!("<line x1=\"0\" y1=\"{ay:.2}\" x2=\"{w}\" y2=\"{ay:.2}\" stroke=\"#555\" stroke-width=\"1.5\"/>\n");
-    for x in ticks(view.xmin, view.xmax, sx) {
-        if x.abs() > sx * 0.01 {
-            s += &format!("<text x=\"{:.2}\" y=\"{:.2}\" fill=\"#444\" text-anchor=\"middle\">{}</text>\n", px(x), (ay + 14.0).min(hf - 4.0), fmt_tick(x, sx));
-        }
-    }
-    for y in ticks(view.ymin, view.ymax, sy) {
-        if y.abs() > sy * 0.01 {
-            s += &format!("<text x=\"{:.2}\" y=\"{:.2}\" fill=\"#444\" text-anchor=\"{}\">{}</text>\n", if ax > wf - 40.0 { ax - 5.0 } else { ax + 5.0 }, py(y) + 4.0, if ax > wf - 40.0 { "end" } else { "start" }, fmt_tick(y, sy));
-        }
-    }
-    for c in &cmds {
-        match c {
-            Cmd::Poly(pts, col) => {
-                let p: Vec<String> = pts.iter().map(|(x, y)| format!("{:.2},{:.2}", px(*x), py(*y))).collect();
-                s += &format!("<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"2.2\" stroke-linejoin=\"round\" points=\"{}\"/>\n", col.hex(), p.join(" "));
+    let pts_attr = |pts: &[(f64, f64)]| pts.iter().map(|(x, y)| format!("{:.2},{:.2}", x.clamp(-1e6, 1e6), y.clamp(-1e6, 1e6))).collect::<Vec<_>>().join(" ");
+    for p in &plan.prims {
+        match p {
+            Prim::Line { pts, color, width, alpha } => {
+                s += &format!("<polyline fill=\"none\" stroke=\"{}\" stroke-opacity=\"{}\" stroke-width=\"{}\" stroke-linejoin=\"round\" points=\"{}\"/>\n", color.hex(), alpha, width, pts_attr(pts));
             }
-            Cmd::Dots(pts, col) => {
-                for (x, y) in pts {
-                    s += &format!("<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"4\" fill=\"{}\"/>\n", px(*x), py(*y), col.hex());
-                }
-            }
-            Cmd::Segs(segs, col) => {
+            Prim::Segs { segs, color, width, alpha } => {
                 let mut d = String::new();
                 for [a, b] in segs {
-                    d += &format!("M{:.2} {:.2}L{:.2} {:.2}", px(a.0), py(a.1), px(b.0), py(b.1));
+                    d += &format!("M{:.2} {:.2}L{:.2} {:.2}", a.0, a.1, b.0, b.1);
                 }
-                s += &format!("<path fill=\"none\" stroke=\"{}\" stroke-width=\"2.2\" d=\"{}\"/>\n", col.hex(), d);
+                s += &format!("<path fill=\"none\" stroke=\"{}\" stroke-opacity=\"{}\" stroke-width=\"{}\" d=\"{}\"/>\n", color.hex(), alpha, width, d);
+            }
+            Prim::Dots { pts, color, r, alpha } => {
+                for (x, y) in pts {
+                    s += &format!("<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{}\" fill=\"{}\" fill-opacity=\"{}\"/>\n", x, y, r, color.hex(), alpha);
+                }
+            }
+            Prim::Fill { mask, color, alpha } => {
+                s += &format!("<g fill=\"{}\" fill-opacity=\"{}\" shape-rendering=\"crispEdges\">\n", color.hex(), alpha);
+                for y in 0..plan.h {
+                    let row = &mask[y * plan.w..(y + 1) * plan.w];
+                    let mut x = 0;
+                    while x < plan.w {
+                        if row[x] != 0 {
+                            let x0 = x;
+                            while x < plan.w && row[x] != 0 {
+                                x += 1;
+                            }
+                            s += &format!("<rect x=\"{x0}\" y=\"{y}\" width=\"{}\" height=\"1\"/>\n", x - x0);
+                        } else {
+                            x += 1;
+                        }
+                    }
+                }
+                s += "</g>\n";
+            }
+            Prim::Text { x, y, s: t, size, color, alpha, anchor } => {
+                let a = match anchor {
+                    Anchor::Left => "start",
+                    Anchor::Center => "middle",
+                    Anchor::Right => "end",
+                };
+                s += &format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"{:.1}\" fill=\"{}\" fill-opacity=\"{}\" text-anchor=\"{}\" dominant-baseline=\"central\">{}</text>\n", x, y, size * 0.85, color.hex(), alpha, a, esc(t));
             }
         }
     }
     if !it.scene.title.is_empty() {
-        s += &format!("<text x=\"{}\" y=\"22\" text-anchor=\"middle\" font-size=\"15\" fill=\"#222\">{}</text>\n", w / 2, esc(&it.scene.title));
+        let c = if plan.bg.is_dark() { "#eee" } else { "#222" };
+        s += &format!("<text x=\"{}\" y=\"22\" text-anchor=\"middle\" font-size=\"15\" font-family=\"sans-serif\" fill=\"{c}\">{}</text>\n", w / 2, esc(&it.scene.title));
     }
     s += "</svg>\n";
     s
 }
 
-// ---------------- PNG backend (CPU rasteriser, no dependencies) ----------------
+// ---------------- PNG / window backend (CPU rasteriser, no dependencies) ----------------
 
 pub struct Canvas {
     pub w: usize,
@@ -278,13 +557,21 @@ impl Canvas {
     pub fn new(w: usize, h: usize) -> Self {
         Canvas { w, h, px: vec![255; w * h * 3] }
     }
+    pub fn filled(w: usize, h: usize, c: Color) -> Self {
+        let mut px = Vec::with_capacity(w * h * 3);
+        for _ in 0..w * h {
+            px.extend_from_slice(&[c.0, c.1, c.2]);
+        }
+        Canvas { w, h, px }
+    }
     fn blend(&mut self, x: usize, y: usize, c: Color, a: f64) {
         let i = (y * self.w + x) * 3;
         for (k, v) in [c.0, c.1, c.2].into_iter().enumerate() {
             self.px[i + k] = (self.px[i + k] as f64 * (1.0 - a) + v as f64 * a).round() as u8;
         }
     }
-    pub fn seg(&mut self, a: (f64, f64), b: (f64, f64), width: f64, c: Color) {
+    /// Walk the pixels near the capsule a-b of the given width, calling `f(x, y, coverage)`.
+    fn seg_cov(&self, a: (f64, f64), b: (f64, f64), width: f64, mut f: impl FnMut(usize, usize, f64)) {
         if !(a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite()) {
             return;
         }
@@ -306,33 +593,108 @@ impl Canvas {
                 let d = ((cx - (a.0 + t * dx)).powi(2) + (cy - (a.1 + t * dy)).powi(2)).sqrt();
                 let cov = (width / 2.0 + 0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    self.blend(x, y, c, cov);
+                    f(x, y, cov);
                 }
             }
         }
     }
-    pub fn dot(&mut self, p: (f64, f64), r: f64, c: Color) {
-        self.seg(p, p, r * 2.0, c);
+    pub fn seg(&mut self, a: (f64, f64), b: (f64, f64), width: f64, c: Color) {
+        let mut hits = Vec::new();
+        self.seg_cov(a, b, width, |x, y, cov| hits.push((x, y, cov)));
+        for (x, y, cov) in hits {
+            self.blend(x, y, c, cov);
+        }
+    }
+    /// Stroke many segments as ONE shape: overlaps (joints) do not get darker when `alpha < 1`.
+    pub fn stroke(&mut self, segs: impl Iterator<Item = [(f64, f64); 2]>, width: f64, c: Color, alpha: f64) {
+        if alpha >= 0.999 {
+            for [a, b] in segs {
+                self.seg(a, b, width, c);
+            }
+            return;
+        }
+        let mut cov = vec![0f32; self.w * self.h];
+        let w = self.w;
+        for [a, b] in segs {
+            self.seg_cov(a, b, width, |x, y, v| {
+                let slot = &mut cov[y * w + x];
+                *slot = slot.max(v as f32);
+            });
+        }
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let v = cov[y * self.w + x] as f64;
+                if v > 0.0 {
+                    self.blend(x, y, c, v * alpha);
+                }
+            }
+        }
+    }
+    pub fn dot(&mut self, p: (f64, f64), r: f64, c: Color, alpha: f64) {
+        let mut hits = Vec::new();
+        self.seg_cov(p, p, r * 2.0, |x, y, cov| hits.push((x, y, cov)));
+        for (x, y, cov) in hits {
+            self.blend(x, y, c, cov * alpha);
+        }
+    }
+    fn fill_mask(&mut self, mask: &[u8], c: Color, alpha: f64) {
+        for (i, m) in mask.iter().enumerate() {
+            if *m != 0 {
+                self.blend(i % self.w, i / self.w, c, alpha);
+            }
+        }
+    }
+    /// Text with the built-in 7x14 font scaled to `size` pixels tall (nearest neighbour).
+    pub fn text_sized(&mut self, x: f64, y_mid: f64, s: &str, size: f64, c: Color, alpha: f64, anchor: Anchor) {
+        use crate::font::{FONT, FONT_H, FONT_W};
+        let scale = (size / FONT_H as f64).max(0.05);
+        let cw = FONT_W as f64 * scale;
+        let total = cw * s.chars().count() as f64;
+        let x0 = match anchor {
+            Anchor::Left => x,
+            Anchor::Center => x - total / 2.0,
+            Anchor::Right => x - total,
+        };
+        let y0 = y_mid - FONT_H as f64 * scale / 2.0;
+        let ph = (FONT_H as f64 * scale).ceil() as i64;
+        let pw = cw.ceil() as i64;
+        for (k, ch) in s.chars().enumerate() {
+            let code = ch as usize;
+            if !(33..=126).contains(&code) {
+                continue;
+            }
+            let rows = &FONT[code - 32];
+            let gx = (x0 + k as f64 * cw).round() as i64;
+            let gy = y0.round() as i64;
+            for dy in 0..ph {
+                let sy = ((dy as f64 + 0.5) / scale) as usize;
+                if sy >= FONT_H {
+                    continue;
+                }
+                for dx in 0..pw {
+                    let sx = ((dx as f64 + 0.5) / scale) as usize;
+                    if sx >= FONT_W || rows[sy] >> (FONT_W - 1 - sx) & 1 == 0 {
+                        continue;
+                    }
+                    let (px, py) = (gx + dx, gy + dy);
+                    if px >= 0 && py >= 0 && (px as usize) < self.w && (py as usize) < self.h {
+                        self.blend(px as usize, py as usize, c, alpha);
+                    }
+                }
+            }
+        }
     }
 }
 
-
-const GLYPHS: [(char, [u8; 7]); 12] = [
-    ('0', [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110]),
-    ('1', [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]),
-    ('2', [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111]),
-    ('3', [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110]),
-    ('4', [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010]),
-    ('5', [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]),
-    ('6', [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110]),
-    ('7', [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000]),
-    ('8', [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]),
-    ('9', [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100]),
-    ('-', [0, 0, 0, 0b11111, 0, 0, 0]),
-    ('.', [0, 0, 0, 0, 0, 0b01100, 0b01100]),
-];
-
 impl Canvas {
+    /// Translucent filled rectangle (UI overlays).
+    pub fn fill_rect_a(&mut self, x: i64, y: i64, w: i64, h: i64, c: Color, a: f64) {
+        for yy in y.max(0)..(y + h).min(self.h as i64) {
+            for xx in x.max(0)..(x + w).min(self.w as i64) {
+                self.blend(xx as usize, yy as usize, c, a);
+            }
+        }
+    }
     pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, c: Color) {
         for yy in y.max(0)..(y + h).min(self.h as i64) {
             for xx in x.max(0)..(x + w).min(self.w as i64) {
@@ -381,26 +743,7 @@ impl Canvas {
     }
 }
 
-pub const TEXT_W: usize = 6;
-pub const TEXT_H: usize = 7;
-
 impl Canvas {
-    /// Draw digits, '-' and '.' with a built-in 5x7 font. (x, y) is the top-left.
-    pub fn text(&mut self, x: i64, y: i64, s: &str, c: Color) {
-        for (k, ch) in s.chars().enumerate() {
-            let Some((_, rows)) = GLYPHS.iter().find(|(g, _)| *g == ch) else { continue };
-            for (ry, bits) in rows.iter().enumerate() {
-                for rx in 0..5 {
-                    if bits >> (4 - rx) & 1 == 1 {
-                        let (px, py) = (x + (k * TEXT_W) as i64 + rx as i64, y + ry as i64);
-                        if px >= 0 && py >= 0 && (px as usize) < self.w && (py as usize) < self.h {
-                            self.blend(px as usize, py as usize, c, 1.0);
-                        }
-                    }
-                }
-            }
-        }
-    }
     pub fn to_bgra(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.w * self.h * 4);
         for p in self.px.chunks_exact(3) {
@@ -408,6 +751,25 @@ impl Canvas {
         }
         out
     }
+}
+
+/// Draw a layout into a canvas.
+pub fn paint(plan: &Plan) -> Canvas {
+    let mut cv = Canvas::filled(plan.w, plan.h, plan.bg);
+    for p in &plan.prims {
+        match p {
+            Prim::Line { pts, color, width, alpha } => cv.stroke(pts.windows(2).map(|w| [w[0], w[1]]), *width, *color, *alpha),
+            Prim::Segs { segs, color, width, alpha } => cv.stroke(segs.iter().copied(), *width, *color, *alpha),
+            Prim::Dots { pts, color, r, alpha } => {
+                for p in pts {
+                    cv.dot(*p, *r, *color, *alpha);
+                }
+            }
+            Prim::Fill { mask, color, alpha } => cv.fill_mask(mask, *color, *alpha),
+            Prim::Text { x, y, s, size, color, alpha, anchor } => cv.text_sized(*x, *y, s, *size, *color, *alpha, *anchor),
+        }
+    }
+    cv
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -473,66 +835,5 @@ pub fn render_png(it: &mut Interp) -> Vec<u8> {
 
 /// Rasterise the scene for `view` into a fresh canvas (used by PNG export and the window).
 pub fn draw_canvas(it: &mut Interp, view: View, w: u32, h: u32) -> Canvas {
-    let (w, h) = (w as usize, h as usize);
-    let cmds = tessellate(it, view, w as u32, h as u32);
-    let mut cv = Canvas::new(w, h);
-    let (wf, hf) = (w as f64, h as f64);
-    let px = |p: (f64, f64)| {
-        (
-            ((p.0 - view.xmin) / (view.xmax - view.xmin) * wf).clamp(-1e6, 1e6),
-            ((view.ymax - p.1) / (view.ymax - view.ymin) * hf).clamp(-1e6, 1e6),
-        )
-    };
-    let (sx, sy) = (nice_step(view.xmax - view.xmin), nice_step(view.ymax - view.ymin));
-    if it.scene.grid {
-        for x in ticks(view.xmin, view.xmax, sx) {
-            let a = px((x, view.ymin)).0;
-            cv.seg((a, 0.0), (a, hf), 1.0, Color(227, 227, 227));
-        }
-        for y in ticks(view.ymin, view.ymax, sy) {
-            let a = px((view.xmin, y)).1;
-            cv.seg((0.0, a), (wf, a), 1.0, Color(227, 227, 227));
-        }
-    }
-    let o = px((0.0, 0.0));
-    cv.seg((o.0, 0.0), (o.0, hf), 1.5, Color(85, 85, 85));
-    cv.seg((0.0, o.1), (wf, o.1), 1.5, Color(85, 85, 85));
-    for c in &cmds {
-        match c {
-            Cmd::Poly(pts, col) => {
-                for p in pts.windows(2) {
-                    cv.seg(px(p[0]), px(p[1]), 2.2, *col);
-                }
-            }
-            Cmd::Dots(pts, col) => {
-                for p in pts {
-                    cv.dot(px(*p), 4.0, *col);
-                }
-            }
-            Cmd::Segs(segs, col) => {
-                for [a, b] in segs {
-                    cv.seg(px(*a), px(*b), 2.2, *col);
-                }
-            }
-        }
-    }
-    // tick labels
-    let lab = Color(68, 68, 68);
-    let ay = o.1.clamp(0.0, hf - 1.0);
-    let ax = o.0.clamp(0.0, wf - 1.0);
-    for x in ticks(view.xmin, view.xmax, sx) {
-        if x.abs() > sx * 0.01 {
-            let t = fmt_tick(x, sx);
-            let px_ = px((x, 0.0)).0 as i64 - (t.len() * TEXT_W) as i64 / 2;
-            cv.text(px_, (ay as i64 + 5).min(h as i64 - TEXT_H as i64 - 2), &t, lab);
-        }
-    }
-    for y in ticks(view.ymin, view.ymax, sy) {
-        if y.abs() > sy * 0.01 {
-            let t = fmt_tick(y, sy);
-            let tx = if ax > wf - 60.0 { ax as i64 - 5 - (t.len() * TEXT_W) as i64 } else { ax as i64 + 5 };
-            cv.text(tx, px((0.0, y)).1 as i64 - 3, &t, lab);
-        }
-    }
-    cv
+    paint(&layout(it, view, w, h))
 }

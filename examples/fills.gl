@@ -1,0 +1,10 @@
+` Inequalities fill the region where they hold. Later fills are drawn on top. `
+background("white");
+x < 2, "red", 0.25;                    ` colour, opacity 0..1 `
+y > x^2 - 3, "royalblue", 0.35;
+x^2 + y^2 < 9, rgba(0, 160, 80, 0.4);
+-1 < x < 1 && y < 0, "orange", 0.6;    ` chained comparison, && `
+plot x^2 - 3, "black", 3;              ` colour, thickness, opacity `
+text(2.2, 4, "x < 2 is red", 16, "red");
+hud(10, 10, "fills example", {size: 18, color: rgb(40, 40, 40)});
+view(-6, 6, -5, 5);

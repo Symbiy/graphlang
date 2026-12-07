@@ -1,0 +1,6 @@
+grid("log");
+plot x^2, "red";
+plot sqrt(x), "blue";
+plot 10*x, "green", 2, 0.6;
+view(0.1, 1000, 0.1, 100000);
+ticks("y", true);

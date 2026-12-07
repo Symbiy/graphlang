@@ -6,9 +6,10 @@
 //! Graph controls: drag to pan, scroll to zoom at the cursor, arrows pan,
 //! +/- zoom, `r` resets the view.
 use crate::editor::{Editor, KeyResult};
-use crate::interp::Interp;
+use crate::interp::{Interp, Value};
+use std::collections::HashMap;
 use crate::render::{default_view, draw_canvas, Canvas};
-use crate::scene::{Color, View};
+use crate::scene::{Color, SliderDef, View};
 use crate::x11::{Event, Window};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -19,6 +20,8 @@ pub enum Action {
     Repaint,
     Redraw,
     Quit,
+    /// A slider moved (its new value is in `State::sliders`).
+    Slider,
 }
 
 pub struct State {
@@ -34,12 +37,18 @@ pub struct State {
     pub locked: bool,
     /// Simulation paused (Space / F6).
     pub paused: bool,
+    /// Sliders declared by the program (drawn bottom-left over the graph).
+    pub sliders: Vec<SliderDef>,
+    sl_drag: Option<usize>,
+    /// Logarithmic axes: panning and zooming happen in log space.
+    pub xlog: bool,
+    pub ylog: bool,
     drag: Option<(i16, i16, View)>,
 }
 
 impl State {
     pub fn new(view: View, w: u32, h: u32) -> Self {
-        State { view, home: view, w, h, pane_w: 0, quit_keys: true, locked: false, paused: false, drag: None }
+        State { view, home: view, w, h, pane_w: 0, quit_keys: true, locked: false, paused: false, sliders: Vec::new(), sl_drag: None, xlog: false, ylog: false, drag: None }
     }
 
     /// Width in pixels of the graph area.
@@ -47,23 +56,54 @@ impl State {
         self.w.saturating_sub(self.pane_w).max(1)
     }
 
-    fn zoom_at(&mut self, cx: f64, cy: f64, f: f64) {
+    /// The view in "transformed" coordinates (natural log on logarithmic axes).
+    fn tv(&self) -> View {
         let v = self.view;
+        let t = |x: f64, log: bool| if log { x.max(1e-300).ln() } else { x };
+        View { xmin: t(v.xmin, self.xlog), xmax: t(v.xmax, self.xlog), ymin: t(v.ymin, self.ylog), ymax: t(v.ymax, self.ylog) }
+    }
+
+    fn set_tv(&mut self, t: View) {
+        let u = |x: f64, log: bool| if log { x.exp() } else { x };
+        self.view = View { xmin: u(t.xmin, self.xlog), xmax: u(t.xmax, self.xlog), ymin: u(t.ymin, self.ylog), ymax: u(t.ymax, self.ylog) };
+    }
+
+    fn zoom_at(&mut self, cx: f64, cy: f64, f: f64) {
+        let v = self.tv();
         let (xr, yr) = (v.xmax - v.xmin, v.ymax - v.ymin);
         let wx = v.xmin + cx / self.gw() as f64 * xr;
         let wy = v.ymax - cy / self.h as f64 * yr;
-        self.view = View {
+        self.set_tv(View {
             xmin: wx - (wx - v.xmin) * f,
             xmax: wx + (v.xmax - wx) * f,
             ymin: wy - (wy - v.ymin) * f,
             ymax: wy + (v.ymax - wy) * f,
-        };
+        });
     }
 
     fn pan_frac(&mut self, fx: f64, fy: f64) {
-        let v = self.view;
+        let v = self.tv();
         let (dx, dy) = ((v.xmax - v.xmin) * fx, (v.ymax - v.ymin) * fy);
-        self.view = View { xmin: v.xmin + dx, xmax: v.xmax + dx, ymin: v.ymin + dy, ymax: v.ymax + dy };
+        self.set_tv(View { xmin: v.xmin + dx, xmax: v.xmax + dx, ymin: v.ymin + dy, ymax: v.ymax + dy });
+    }
+
+    /// Which slider (if any) is under graph-relative pixel `(gx, gy)`.
+    pub fn slider_at(&self, gx: i64, gy: i64) -> Option<usize> {
+        let n = self.sliders.len();
+        (0..n).find(|&i| {
+            let y = slider_row_y(self.h, n, i);
+            gy >= y && gy < y + SL_ROW && gx >= SL_X + SL_LABEL - 8 && gx <= SL_X + SL_LABEL + SL_TRACK + 8
+        })
+    }
+
+    fn slider_set(&mut self, i: usize, gx: i64) {
+        let t = ((gx - (SL_X + SL_LABEL)) as f64 / SL_TRACK as f64).clamp(0.0, 1.0);
+        let sl = &mut self.sliders[i];
+        let mut v = sl.min + t * (sl.max - sl.min);
+        if sl.step > 0.0 {
+            v = (sl.min + ((v - sl.min) / sl.step).round() * sl.step).clamp(sl.min, sl.max);
+        }
+        sl.value = v;
     }
 
     pub fn handle(&mut self, e: Event) -> Action {
@@ -84,17 +124,36 @@ impl State {
                 }
                 // keep the scale (pixels per unit) and the top-left corner
                 let new_gw = nw - self.pane_w;
-                let v = self.view;
+                let v = self.tv();
                 let xr = (v.xmax - v.xmin) * new_gw as f64 / self.gw() as f64;
                 let yr = (v.ymax - v.ymin) * nh as f64 / self.h as f64;
-                self.view = View { xmin: v.xmin, xmax: v.xmin + xr, ymin: v.ymax - yr, ymax: v.ymax };
+                self.set_tv(View { xmin: v.xmin, xmax: v.xmin + xr, ymin: v.ymax - yr, ymax: v.ymax });
                 self.w = nw;
                 self.h = nh;
                 Action::Redraw
             }
+            Event::Button { button: 1, x, y, press: true } if self.slider_at((x - pane) as i64, y as i64).is_some() => {
+                let i = self.slider_at((x - pane) as i64, y as i64).unwrap();
+                self.sl_drag = Some(i);
+                self.slider_set(i, (x - pane) as i64);
+                Action::Slider
+            }
+            Event::Motion { x, state, .. } if self.sl_drag.is_some() => {
+                let i = self.sl_drag.unwrap();
+                if state & 0x100 == 0 || i >= self.sliders.len() {
+                    self.sl_drag = None;
+                    return Action::None;
+                }
+                self.slider_set(i, (x - pane) as i64);
+                Action::Slider
+            }
+            Event::Button { button: 1, press: false, .. } if self.sl_drag.is_some() => {
+                self.sl_drag = None;
+                Action::None
+            }
             Event::Button { button: 1, .. } | Event::Button { button: 4 | 5, .. } | Event::Motion { .. } if self.locked => Action::None,
             Event::Button { button: 1, x, y, press } => {
-                self.drag = if press { Some((x, y, self.view)) } else { None };
+                self.drag = if press { Some((x, y, self.tv())) } else { None };
                 Action::None
             }
             Event::Button { button: b @ (4 | 5), x, y, press: true } => {
@@ -108,7 +167,7 @@ impl State {
                 if let Some((sx, sy, v0)) = self.drag {
                     let dx = (x - sx) as f64 * (v0.xmax - v0.xmin) / self.gw() as f64;
                     let dy = (y - sy) as f64 * (v0.ymax - v0.ymin) / self.h as f64;
-                    self.view = View { xmin: v0.xmin - dx, xmax: v0.xmax - dx, ymin: v0.ymin + dy, ymax: v0.ymax + dy };
+                    self.set_tv(View { xmin: v0.xmin - dx, xmax: v0.xmax - dx, ymin: v0.ymin + dy, ymax: v0.ymax + dy });
                     return Action::Redraw;
                 }
                 Action::None
@@ -158,6 +217,47 @@ impl State {
     }
 }
 
+const SL_ROW: i64 = 26;
+const SL_X: i64 = 14;
+const SL_LABEL: i64 = 124;
+const SL_TRACK: i64 = 170;
+const SL_MARGIN: i64 = 12;
+
+fn slider_row_y(h: u32, n: usize, i: usize) -> i64 {
+    h as i64 - SL_MARGIN - (n - i) as i64 * SL_ROW
+}
+
+fn fmt_slider(v: f64, step: f64) -> String {
+    let dec = if step > 0.0 { (-step.log10().floor()).clamp(0.0, 6.0) as usize } else { 3 };
+    let s = format!("{:.*}", dec, v);
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+/// Draw the sliders over a graph canvas whose left edge is at `ox`.
+fn draw_sliders(cv: &mut Canvas, sliders: &[SliderDef], ox: i64, h: u32) {
+    let n = sliders.len();
+    if n == 0 {
+        return;
+    }
+    let top = slider_row_y(h, n, 0);
+    cv.fill_rect_a(ox + 4, top - 4, SL_X + SL_LABEL + SL_TRACK + 14, n as i64 * SL_ROW + 8, Color(248, 248, 248), 0.88);
+    for (i, sl) in sliders.iter().enumerate() {
+        let y = slider_row_y(h, n, i);
+        let label = format!("{} = {}", sl.name, fmt_slider(sl.value, sl.step));
+        let clip = (ox, y, ox + SL_X + SL_LABEL - 4, y + SL_ROW);
+        for (k, ch) in label.chars().enumerate() {
+            cv.glyph(ox + SL_X + (k * 7) as i64, y + 6, ch, Color(40, 40, 40), clip);
+        }
+        let x0 = ox + SL_X + SL_LABEL;
+        let t = ((sl.value - sl.min) / (sl.max - sl.min)).clamp(0.0, 1.0);
+        let my = y + SL_ROW / 2;
+        cv.fill_rect(x0, my - 2, SL_TRACK, 4, Color(205, 205, 205));
+        cv.fill_rect(x0, my - 2, (SL_TRACK as f64 * t) as i64, 4, Color(70, 110, 200));
+        cv.dot((x0 as f64 + SL_TRACK as f64 * t, my as f64), 7.0, Color(70, 110, 200), 1.0);
+        cv.dot((x0 as f64 + SL_TRACK as f64 * t, my as f64), 3.0, Color(255, 255, 255), 1.0);
+    }
+}
+
 /// Block for the next event, or until `wake` elapses (then a harmless `Expose` is returned so the
 /// caller can run its timers). `None` for `wake` means wait indefinitely.
 fn wait_event(win: &mut Window, wake: Option<Duration>) -> Result<Option<Event>, String> {
@@ -191,18 +291,26 @@ fn tick_wake(hz: Option<f64>, paused: bool, last: Instant) -> Option<Duration> {
 fn graph_frame(it: &mut Interp, st: &State) -> Vec<u8> {
     let mut cv = draw_canvas(it, st.view, st.w, st.h);
     if st.paused && it.ticker.is_some() {
-        cv.label(8, 8, "paused - Space to resume", Color(255, 255, 255), Color(60, 60, 60));
+        cv.label(cv.w as i64 - 24 * 7 - 16, 8, "paused - Space to resume", Color(255, 255, 255), Color(60, 60, 60));
     }
+    draw_sliders(&mut cv, &st.sliders, 0, st.h);
     cv.to_bgra()
 }
 
 /// Open a window showing the interpreter's scene and run until it is closed.
-pub fn run(it: &mut Interp) -> Result<(), String> {
+pub type Rerun<'a> = &'a dyn Fn(&HashMap<String, f64>) -> Result<Interp, String>;
+
+/// Open a window for the program's scene. `rerun` rebuilds the program with given slider values;
+/// it is what makes sliders work in an exported executable.
+pub fn run(it: &mut Interp, rerun: Option<Rerun>) -> Result<(), String> {
     let (w0, h0) = (it.scene.width as u16, it.scene.height as u16);
     let title = if it.scene.title.is_empty() { "GraphLang".to_string() } else { it.scene.title.clone() };
     let mut win = Window::open(&title, w0, h0)?;
     let mut st = State::new(default_view(&it.scene), w0 as u32, h0 as u32);
     st.locked = it.scene.lock_view;
+    st.sliders = it.sliders.clone();
+    st.xlog = it.scene.xlog;
+    st.ylog = it.scene.ylog;
     let mut frame = graph_frame(it, &st);
     win.put_image(st.w, st.h, &frame)?;
     let mut last_tick = Instant::now();
@@ -213,7 +321,7 @@ pub fn run(it: &mut Interp) -> Result<(), String> {
         while let Some(e) = win.next_event(false)? {
             evs.push(e);
         }
-        let (mut redraw, mut repaint) = (false, false);
+        let (mut redraw, mut repaint, mut slider_moved) = (false, false, false);
         for e in evs {
             match st.handle(e) {
                 Action::Quit => {
@@ -224,7 +332,34 @@ pub fn run(it: &mut Interp) -> Result<(), String> {
                 }
                 Action::Redraw => redraw = true,
                 Action::Repaint => repaint = true,
+                Action::Slider => slider_moved = true,
                 Action::None => {}
+            }
+        }
+        if slider_moved {
+            redraw = true;
+            if it.ticker.is_some() {
+                // a running simulation keeps its state: the variable is just updated in place
+                for sl in &st.sliders {
+                    it.globals.assign(&sl.name, Value::Num(sl.value));
+                }
+            } else if let Some(rr) = rerun {
+                let vals: HashMap<String, f64> = st.sliders.iter().map(|s| (s.name.clone(), s.value)).collect();
+                match rr(&vals) {
+                    Ok(n) => {
+                        *it = n;
+                        // keep the slider the mouse is holding
+                        for (a, b) in st.sliders.iter_mut().zip(it.sliders.iter()) {
+                            a.min = b.min;
+                            a.max = b.max;
+                            a.step = b.step;
+                        }
+                        if st.sliders.len() != it.sliders.len() {
+                            st.sliders = it.sliders.clone();
+                        }
+                    }
+                    Err(e) => eprintln!("{e}"),
+                }
             }
         }
         if let Some(hz) = it.ticker.as_ref().map(|t| t.1) {
@@ -264,8 +399,9 @@ enum Focus {
 }
 
 /// Run `src`. `live` runs are sandboxed (no file writes) and time-limited.
-fn execute(src: &str, live: bool, base_dir: &std::path::Path) -> (Result<Interp, String>, String) {
+fn execute(src: &str, live: bool, base_dir: &std::path::Path, sliders: &HashMap<String, f64>) -> (Result<Interp, String>, String) {
     let mut it = Interp::new();
+    it.slider_values = sliders.clone();
     it.base_dir = base_dir.to_path_buf();
     it.capture = Some(String::new());
     it.allow_side_effects = !live;
@@ -303,6 +439,8 @@ pub struct Session {
     editor_drag: bool,
     last_click: Option<(Instant, i16, i16)>,
     last_tick: Instant,
+    /// Slider values by name; they survive edits and re-runs of the program.
+    slider_vals: HashMap<String, f64>,
 }
 
 impl Session {
@@ -326,6 +464,7 @@ impl Session {
             editor_drag: false,
             last_click: None,
             last_tick: Instant::now(),
+            slider_vals: HashMap::new(),
             clipboard_out: None,
             want_paste: false,
             base_dir: PathBuf::new(),
@@ -338,23 +477,26 @@ impl Session {
         let (gw, gh) = (s.cur.scene.width, s.cur.scene.height);
         s.st.w = PANE_W + gw;
         s.st.h = gh.max(400);
-        let v = default_view(&crate::scene::Scene { width: gw, height: s.st.h, ..Default::default() });
+        let v = default_view(&crate::scene::Scene { width: gw, height: s.st.h, xlog: s.cur.scene.xlog, ylog: s.cur.scene.ylog, ..Default::default() });
         s.st.view = s.cur.scene.view.unwrap_or(v);
         s.st.home = s.st.view;
         s
     }
 
     fn run_now(&mut self, live: bool) {
-        let (res, out) = execute(&self.ed.text(), live, &self.base_dir);
+        let (res, out) = execute(&self.ed.text(), live, &self.base_dir, &self.slider_vals);
         self.live_sandbox = live;
         match res {
             Ok(it) => {
                 self.error = None;
                 self.st.locked = it.scene.lock_view;
+                self.st.xlog = it.scene.xlog;
+                self.st.ylog = it.scene.ylog;
+                self.st.sliders = it.sliders.clone();
                 if self.st.locked {
                     // a locked view always shows exactly what the program asked for
                     let v = it.scene.view.unwrap_or_else(|| {
-                        default_view(&crate::scene::Scene { width: self.st.gw(), height: self.st.h, ..Default::default() })
+                        default_view(&crate::scene::Scene { width: self.st.gw(), height: self.st.h, xlog: it.scene.xlog, ylog: it.scene.ylog, ..Default::default() })
                     });
                     self.st.view = v;
                     self.st.home = v;
@@ -528,9 +670,27 @@ impl Session {
             Action::Quit => return true,
             Action::Redraw => self.need_graph = true,
             Action::Repaint => self.repaint = true,
+            Action::Slider => self.apply_sliders(),
             Action::None => {}
         }
         false
+    }
+
+    /// A slider moved: remember the values, then re-run the program (or, while a simulation is
+    /// running, just update the variables so its state is kept).
+    fn apply_sliders(&mut self) {
+        for sl in &self.st.sliders {
+            self.slider_vals.insert(sl.name.clone(), sl.value);
+        }
+        if self.cur.ticker.is_some() {
+            for sl in &self.st.sliders {
+                self.cur.globals.assign(&sl.name, Value::Num(sl.value));
+            }
+        } else {
+            self.run_pending = Some(self.live_sandbox);
+        }
+        self.need_graph = true;
+        self.repaint = true;
     }
 
     /// Run one simulation step of `dt` seconds (no-op without a ticker).
@@ -539,8 +699,17 @@ impl Session {
             return;
         }
         self.cur.deadline = Some(Instant::now() + Duration::from_millis(250));
+        // print() inside the step replaces the output line each frame, so it shows live values
+        self.cur.capture = Some(String::new());
         let r = self.cur.tick(dt);
         self.cur.deadline = None;
+        if let Some(out) = self.cur.capture.take() {
+            if !out.is_empty() {
+                self.output = out;
+                self.note = None;
+                self.repaint = true;
+            }
+        }
         if let Err(e) = r {
             self.error = Some(format!("ticker stopped: {e}"));
         }
@@ -598,8 +767,9 @@ impl Session {
             cv.blit(g, self.st.pane_w as usize);
         }
         if self.st.paused && self.cur.ticker.is_some() {
-            cv.label(self.st.pane_w as i64 + 8, 8, "paused - Space/F6 to resume", Color(255, 255, 255), Color(60, 60, 60));
+            cv.label(self.st.w as i64 - 27 * 7 - 16, 8, "paused - Space/F6 to resume", Color(255, 255, 255), Color(60, 60, 60));
         }
+        draw_sliders(&mut cv, &self.st.sliders, self.st.pane_w as i64, self.st.h);
         let (status, color) = if let Some(n) = &self.note {
             (n.clone(), NOTE)
         } else if let Some(e) = &self.error {
@@ -889,5 +1059,60 @@ mod tests {
         let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         let png = crate::render::encode_png(s.st.w as usize, s.st.h as usize, &rgb);
         std::fs::write(std::env::temp_dir().join("graphlang_editor_frame.png"), png).unwrap();
+    }
+
+    fn slider_click(s: &mut Session, frac: f64) {
+        let n = s.st.sliders.len();
+        let y = (slider_row_y(s.st.h, n, 0) + SL_ROW / 2) as i16;
+        let x = (s.st.pane_w as i64 + SL_X + SL_LABEL + (SL_TRACK as f64 * frac) as i64) as i16;
+        s.on_event(Event::Button { button: 1, x, y, press: true });
+        s.on_event(Event::Button { button: 1, x, y, press: false });
+        s.update();
+    }
+
+    #[test]
+    fn dragging_a_slider_reruns_the_program_and_keeps_its_value_across_edits() {
+        let mut s = Session::new(None, "let a = slider(0, 10, 5, 0.5);\nplot a*x;\n".into());
+        s.update();
+        assert_eq!(s.st.sliders.len(), 1);
+        slider_click(&mut s, 1.0);
+        assert_eq!(s.cur.globals.get("a").unwrap().display(), "10");
+        slider_click(&mut s, 0.5);
+        assert_eq!(s.cur.globals.get("a").unwrap().display(), "5");
+        slider_click(&mut s, 0.25);
+        assert_eq!(s.cur.globals.get("a").unwrap().display(), "2.5");
+        // editing the code re-runs it, and the slider keeps the value the user chose
+        s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 0 });
+        s.update();
+        assert_eq!(s.cur.globals.get("a").unwrap().display(), "2.5");
+        assert_eq!(s.st.sliders[0].value, 2.5);
+    }
+
+    #[test]
+    fn ticker_print_is_live_and_sliders_do_not_reset_a_running_simulation() {
+        let mut s = Session::new(None, "let g = slider(0, 10, 1);\nlet n = 0;\nfn step(dt) { n += 1; print(\"n=\" + str(n) + \" g=\" + str(g)); }\nticker(step, 60);\n".into());
+        s.update();
+        for _ in 0..3 {
+            s.tick_now(0.016);
+        }
+        assert_eq!(s.output.trim(), "n=3 g=1");
+        slider_click(&mut s, 1.0);
+        s.tick_now(0.016);
+        assert_eq!(s.output.trim(), "n=4 g=10", "state kept, new slider value seen, print shows the current values");
+    }
+
+    /// Writes /tmp/graphlang_sliders_frame.png (editor + sliders + live print + paused badge).
+    #[test]
+    fn render_slider_frame_to_png() {
+        let src = "let a = slider(0, 5, 2, 0.1);\nlet b = slider(-3, 3, 0.5);\nlet t = 0;\nplot a*sin(x) + b, rgb(30, 90, 200), 3;\nx > 4, \"orange\", 0.3;\nfn step(dt) { t += dt; print(\"t = \" + str(t)); hud(10, 10, \"t = \" + str(t), 16); }\nticker(step, 60);\nview(-10, 10, -8, 8);";
+        let mut s = Session::new(None, src.into());
+        s.update();
+        s.tick_now(0.5);
+        s.on_event(Event::Key { sym: 0xffc3, pressed: true, state: 0 });
+        s.update();
+        let bgra = s.frame();
+        let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        let png = crate::render::encode_png(s.st.w as usize, s.st.h as usize, &rgb);
+        std::fs::write(std::env::temp_dir().join("graphlang_sliders_frame.png"), png).unwrap();
     }
 }

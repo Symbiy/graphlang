@@ -15,6 +15,12 @@ A Desmos-inspired programming language where graphing is built in. Write real pr
 | Equations: `x^2 = y^x;`, `plot x^2 + y^2 = 25;`, `implicit x = sin(y);`, `plot y = x^2;` | working, tested |
 | List plots: `let a = [1,2,3,4]; plot a*x;` draws four curves (compiled, one per element); `plot [x, 2x];` also works | working, tested |
 | Simulations: `ticker(step, 60)` calls `step(dt)` every frame; Space/F6 pauses; `gl run f.gl --steps N` fast-forwards for PNG/SVG | working, tested |
+| Styling: colours by name / `#rgb` / `#rrggbb` / `rgb()` / `rgba()` / `hsl()`, line width, opacity, `background(color)` | working, tested |
+| Inequality fills: `x < 2, "red", 0.3;` (later fills on top), chained `-1 < x < 1`, `&&` / `||` / `and` / `or` / `not` | working, tested |
+| Grids: cartesian, polar, log / semi-log (real log axes), none; hide axes or tick labels per axis | working, tested |
+| `text(x, y, s, size, color)` in graph coordinates, `hud(px, py, s, ...)` fixed on screen | working, tested |
+| Sliders: `let a = slider(0, 10, 2);` draggable, re-runs the program (in the editor and in exported executables) | working, tested |
+| Numeric keypad `*` `+` `-` `/` `.` and digits type in the editor | working |
 | `lock_view(true)`: window cannot pan/zoom, the view stays as the program set it | working, tested |
 | Plot compiler: pure-math functions compile to bytecode and evaluate in parallel on all cores | working (~33M evals/s on 2 cores vs ~3.4M/s interpreted) |
 | Plot kinds: `plot`, `parametric`, `implicit`, `points`, `line` | working |
@@ -67,6 +73,13 @@ write_file("fib.txt", join(table, "\n"));
 - Equations: any statement `lhs = rhs;` whose left side is not a variable or index is an implicit curve (`lhs - rhs = 0`); so are `plot lhs = rhs;`, `implicit lhs = rhs;` and `|x, y| lhs = rhs`. `plot y = expr;` is an ordinary function plot. A plain `y = 3;` stays an assignment.
 - Simulations: `ticker(step, hz)` registers a function that is called `hz` times a second (default 60, max 240) with `dt`, the seconds since the last call (a step taking no parameters is fine too). Everything the step plots (`points`, `plot`, `line`, ...) lasts **one frame**; what the main program drew stays. State lives in ordinary variables, so `x += vx*dt;` works. `stop_ticker()` ends it, `sim_time()` is the simulated time, and an error in the step stops the ticker and is shown. Space (graph focus) or F6 pauses. In the editor the preview step is limited to 250 ms; editing re-runs the program from the start. `gl run sim.gl --png out.png --steps 120 [--dt 0.016]` fast-forwards for a picture. See `examples/bounce.gl` and `examples/wave.gl`.
 - Lists in plots: when a plotted expression uses a list of numbers (`a*x`, `a*sin(x) + b`), it expands into one compiled curve per element; several lists must have equal length. Palette colours cycle across the curves.
+- **Styling.** Every drawing function takes a style after its data: `plot f, color, width, opacity;` `points(list, color, size, opacity)`, `line(x0,y0,x1,y1, color, width, opacity)`, `parametric(fx, fy, t0, t1, color, width, opacity)`, `implicit(f, color, width, opacity)`. A colour is a name (`"red"`, `"royalblue"`, `"gray"`, ... ), `"#f80"`, `"#ff8800"`, `"#ff880080"` (with alpha), or `rgb(255, 136, 0)`, `rgba(255, 136, 0, 0.5)`, `hsl(30, 1, 0.5)` (hue 0..360, saturation and lightness 0..1). Instead of positional values you can pass a map: `plot sin(x), {color: "red", width: 4, alpha: 0.5};`. Width is in pixels (default 2.2), opacity runs from 0 (invisible) to 1.
+- **Inequalities.** A statement that is an inequality in `x` and/or `y` fills the region where it is true: `x < 2;`  `y > x^2, "blue", 0.3;`  `x^2 + y^2 < 9 && y > 0, rgba(0,160,80,0.4);`. After the condition come colour and opacity (0..1, default 1). Chains work: `-1 < x < 1`. Combine conditions with `&&`/`and`, `||`/`or`, `!`/`not`. Fills are painted in the order written, so a later fill covers an earlier one and a translucent fill blends with what is underneath. `plot y < x^2;` and `region(|x, y| x < 2, "red", 0.3);` are the same thing. (A compiled condition is evaluated for every pixel; one that needs loops or lists is sampled in 4x4 blocks.)
+- **Background and grid.** `background("black")` (grid, axes and default colours adapt to dark backgrounds). `grid(true | false)`, `grid("polar")` (rings and 15 degree rays), `grid("log")` (both axes logarithmic: decade and minor lines, powers of ten labelled), `grid("logx")`, `grid("logy")`, `grid("cartesian")`, `grid("none")`. On log axes the view must be positive and pan/zoom work in log space. `ticks(false)` hides all tick labels, `ticks("x", false)` or `ticks("y", false)` just one axis, `axes(false)` hides the axis lines and labels.
+- **Text.** `text(x, y, "hello", size, color, anchor)` places text at a graph position; `hud(px, py, "...", size, color, anchor)` places it in pixels from the window's top-left (negative values count from the right / bottom, handy with `anchor` `"right"`). `size` is the height in pixels (default 14), `anchor` is `"left"` (default), `"center"` or `"right"`; or pass a map `{size: 20, color: "red", anchor: "center", alpha: 0.5}`. Build strings with `+`, `str()` and `format("{.2}", v)`. The text is ASCII only for now.
+- **Sliders.** `let a = slider(min, max, start, step);` (start defaults to min, step to continuous) defines the variable `a` and draws a slider at the bottom-left of the graph. Dragging it re-runs the program with the new value; the value is remembered while you edit the code. While a `ticker` is running a slider just updates the variable in place (the simulation keeps its state), so use the variable inside `step` for things that should react live; plots drawn outside `step` are only redrawn when there is no ticker. `slider("a", 0, 10)` is the long form. Exported executables get the sliders too.
+- **Scope.** There is one global scope for the program; each function call, `if`/`while`/`for` block and module gets its own inner scope. `let x = ...` always creates a new variable in the current scope (shadowing outer ones); `x = ...`, `x += ...` change the nearest existing `x`, so a function can update globals: `fn step(dt) { t += dt; }` changes the global `t`. Loop variables belong to the loop. A module only sees constants (`pi`, `e`, ...) and its own names.
+- **Live values.** `print` inside a ticker's `step` shows the current value every frame (the output line under the code in the editor, the terminal otherwise); a `print` at the top level runs once. To show a changing value on the graph use `hud(...)` or `text(...)` inside `step`.
 - `2x^2` means `2*(x^2)` (implicit multiplication after a number literal).
 - Arithmetic broadcasts over lists, including nested ones: `sqrt([[1,4],[9]])`.
 - `log(x)` is natural log, `log(x, base)` takes a base.
@@ -84,6 +97,8 @@ write_file("fib.txt", join(table, "\n"));
 | click in the graph, then drag / scroll / `+` `-` / arrows / `r` | pan, zoom, reset the view |
 | Ctrl+Enter or F5 | run the program for real |
 | F6 | pause / resume a running simulation (Space does it when the graph has focus) |
+| numeric keypad | `*` `+` `-` `/` `.` and digits type like the main keys |
+| drag a slider | change its value |
 | Ctrl+S | save |
 | Ctrl+Q or closing the window | quit (no unsaved-changes prompt yet) |
 
@@ -97,7 +112,7 @@ Not in the editor yet: undo/redo, find, a prompt for unsaved changes.
 
 1. GPU path: Vulkan/OpenGL context without external crates is a large job; feed `Program::to_wgsl` into a shader and fall back to the CPU path when no GPU is present.
 2. Native Wayland backend; editor clipboard (X11 selections) and undo.
-3. Sliders, tables, regression, letters in the built-in font (only digits are drawn on axes today).
+3. Tables, regression, undo/redo in the editor, non-ASCII text, a GPU path.
 
 ## Testing the window
 

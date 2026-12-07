@@ -123,6 +123,22 @@ pub struct Window {
     tried_string: bool,
 }
 
+/// Numeric-keypad keysyms that stand for a printable character (KP_Multiply, KP_7, ...) become
+/// that character, so `*`, `+`, `-`, `/`, `.`, `=` and digits type from the keypad too.
+pub fn kp_to_ascii(sym: u32) -> u32 {
+    match sym {
+        0xffaa => '*' as u32,
+        0xffab => '+' as u32,
+        0xffac => ',' as u32,
+        0xffad => '-' as u32,
+        0xffae => '.' as u32,
+        0xffaf => '/' as u32,
+        0xffb0..=0xffb9 => '0' as u32 + (sym - 0xffb0),
+        0xffbd => '=' as u32,
+        _ => sym,
+    }
+}
+
 impl Window {
     pub fn display_available() -> bool {
         std::env::var("DISPLAY").map_or(false, |d| !d.is_empty())
@@ -419,7 +435,7 @@ impl Window {
         let base = (keycode - self.min_kc) as usize * self.per_key;
         let col = |i: usize| if i < self.per_key { self.keysyms.get(base + i).copied().unwrap_or(0) } else { 0 };
         let (shift, caps) = (state & 1 != 0, state & 2 != 0);
-        let mut s = if shift && col(1) != 0 { col(1) } else { col(0) };
+        let mut s = kp_to_ascii(if shift && col(1) != 0 { col(1) } else { col(0) });
         if caps {
             if (0x61..=0x7a).contains(&s) {
                 s -= 0x20;

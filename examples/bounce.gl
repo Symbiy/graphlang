@@ -12,10 +12,14 @@ fn step(dt) {
   if y < 0 { y = 0; vy = -vy * 0.9; }
   if x > 18 { x = 18; vx = -vx; }
   if x < 0  { x = 0;  vx = -vx; }
-  points([[x, y]], "red");
+  points([[x, y]], "red", 3);
+  hud(10, 10, "x = " + format("{.2}", x) + "   y = " + format("{.2}", y), 16);
+  print("x=" + format("{.2}", x) + " y=" + format("{.2}", y));
 }
 
 title("Bouncing ball");
 view(-1, 19, -1, 10);
 lock_view(true);
 ticker(step, 60);
+` Tip: replace gravity with a slider to play with it while it runs:
+  let g = slider(1, 20, 9.8);  and use  vy -= g * dt;  inside step. `

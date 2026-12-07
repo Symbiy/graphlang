@@ -1,0 +1,7 @@
+` Drag the sliders (bottom-left of the graph). Names come from the variables. `
+let a = slider(0, 5, 2, 0.1);
+let b = slider(-3, 3, 0);
+let k = slider(1, 8, 3, 1);
+plot a*sin(k*x) + b, rgb(30, 90, 200), 3;
+hud(10, 10, "a=" + str(a) + "  b=" + str(b) + "  k=" + str(k), 16);
+view(-10, 10, -8, 8);

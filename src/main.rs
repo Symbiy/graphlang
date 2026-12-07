@@ -11,7 +11,9 @@ USAGE:
   gl repl                            interactive prompt
   gl --help";
 
-fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_stem: &str, allow_window: bool) -> Result<(), String> {
+type Rerun<'a> = &'a dyn Fn(&std::collections::HashMap<String, f64>) -> Result<Interp, String>;
+
+fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_stem: &str, allow_window: bool, rerun: Option<Rerun>) -> Result<(), String> {
     if it.scene.items.is_empty() && it.ticker.is_none() {
         return Ok(());
     }
@@ -19,7 +21,7 @@ fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_s
     if svg.is_none() && png.is_none() {
         #[cfg(unix)]
         if allow_window && graphlang::x11::Window::display_available() {
-            match graphlang::gui::run(it) {
+            match graphlang::gui::run(it, rerun) {
                 Ok(()) => return Ok(()),
                 Err(e) => eprintln!("note: could not open a window ({e}); writing the graph to a file instead"),
             }
@@ -47,11 +49,17 @@ fn real_main() -> Result<(), String> {
 
     // App mode: this executable carries its own program.
     if let Some(bundle) = pack::embedded() {
-        let mut it = Interp::new();
-        it.virtual_files = bundle.files.into_iter().collect();
-        it.run(&bundle.main)?;
+        let (main_src, files) = (bundle.main, bundle.files);
+        let make = |vals: &std::collections::HashMap<String, f64>| -> Result<Interp, String> {
+            let mut it = Interp::new();
+            it.virtual_files = files.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            it.slider_values = vals.clone();
+            it.run(&main_src)?;
+            Ok(it)
+        };
+        let mut it = make(&Default::default())?;
         let stem = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or("graph".into());
-        return finish(&mut it, None, None, &stem, true);
+        return finish(&mut it, None, None, &stem, true, Some(&make));
     }
 
     let opt = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
@@ -59,14 +67,26 @@ fn real_main() -> Result<(), String> {
         Some("run") => {
             let file = args.get(1).ok_or("usage: gl run <file.gl>")?;
             let src = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            let mut it = Interp::new();
-            if let Some(sz) = opt("--size") {
-                let (w, h) = sz.split_once('x').ok_or("--size expects WxH")?;
-                it.scene.width = w.parse().map_err(|_| "bad width")?;
-                it.scene.height = h.parse().map_err(|_| "bad height")?;
-            }
-            it.base_dir = std::path::Path::new(file).parent().map(PathBuf::from).unwrap_or_default();
-            it.run(&src)?;
+            let size = match opt("--size") {
+                Some(sz) => {
+                    let (w, h) = sz.split_once('x').ok_or("--size expects WxH")?;
+                    Some((w.parse::<u32>().map_err(|_| "bad width")?, h.parse::<u32>().map_err(|_| "bad height")?))
+                }
+                None => None,
+            };
+            let base = std::path::Path::new(file).parent().map(PathBuf::from).unwrap_or_default();
+            let make = |vals: &std::collections::HashMap<String, f64>| -> Result<Interp, String> {
+                let mut it = Interp::new();
+                if let Some((w, h)) = size {
+                    it.scene.width = w;
+                    it.scene.height = h;
+                }
+                it.base_dir = base.clone();
+                it.slider_values = vals.clone();
+                it.run(&src)?;
+                Ok(it)
+            };
+            let mut it = make(&Default::default())?;
             if let Some(n) = opt("--steps") {
                 // fast-forward a simulation before showing/exporting it
                 let n: usize = n.parse().map_err(|_| "--steps expects a whole number")?;
@@ -79,7 +99,7 @@ fn real_main() -> Result<(), String> {
                 }
             }
             let stem = std::path::Path::new(file).with_extension("");
-            finish(&mut it, opt("--svg").map(Into::into), opt("--png").map(Into::into), &stem.to_string_lossy(), !args.iter().any(|a| a == "--no-window"))
+            finish(&mut it, opt("--svg").map(Into::into), opt("--png").map(Into::into), &stem.to_string_lossy(), !args.iter().any(|a| a == "--no-window"), Some(&make))
         }
         Some("build") => {
             let file = args.get(1).ok_or("usage: gl build <file.gl> -o <output>")?;

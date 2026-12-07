@@ -1,7 +1,7 @@
 use crate::ast::{Expr, Stmt};
 use crate::fast::{self, Lookup, Op, Program, F1S, F2S};
 use crate::interp::{bcast, key_of, norm_index, to_f, values_eq, Interp, Res, Value};
-use crate::scene::{Callable, Color, Item, View};
+use crate::scene::{Callable, Color, Item, View, Anchor, GridKind, SliderDef, Style};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -12,7 +12,7 @@ const OTHERS: &[&str] = &[
     "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
     "remove_file", "input", "time", "random", "exit", "type", "assert", "min", "max", "log", "plot",
-    "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "ticker", "stop_ticker", "sim_time",
+    "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
     "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
 
@@ -90,12 +90,112 @@ fn flatten_nums(a: &[Value], out: &mut Vec<f64>) -> Res<()> {
     Ok(())
 }
 
-fn color_arg(a: &[Value], i: usize, name: &str) -> Res<Option<Color>> {
-    match a.get(i) {
-        None | Some(Value::Nil) => Ok(None),
-        Some(Value::Str(s)) => Color::parse(s).map(Some).ok_or(format!("{name}: unknown color '{s}'")),
-        Some(v) => Err(format!("{name}: color must be a string, got {}", v.type_name())),
+fn set_color(st: &mut Style, v: &Value, name: &str) -> Res<()> {
+    match v {
+        Value::Nil => Ok(()),
+        Value::Str(s) => {
+            let (c, al) = Color::parse_alpha(s).ok_or(format!("{name}: unknown color '{s}'"))?;
+            st.color = Some(c);
+            if let Some(al) = al {
+                st.alpha = al;
+            }
+            Ok(())
+        }
+        other => Err(format!("{name}: color must be a string or rgb(...), got {}", other.type_name())),
     }
+}
+
+/// Style arguments starting at `a[i]`: a colour (name, "#rrggbb", rgb(..), rgba(..)) or a map
+/// `{color, width, alpha}`, then positionally `width, alpha` for lines (`fill`: just `alpha`).
+fn style_args(a: &[Value], i: usize, name: &str, fill: bool) -> Res<Style> {
+    let mut st = Style::default();
+    match a.get(i) {
+        Some(Value::Map(m)) => {
+            for (k, v) in m.borrow().iter() {
+                match k.as_str() {
+                    "color" | "colour" => set_color(&mut st, v, name)?,
+                    "width" | "size" | "thickness" => st.width = Some(to_f(v).map_err(|e| format!("{name}: width: {e}"))?),
+                    "alpha" | "opacity" => st.alpha = to_f(v).map_err(|e| format!("{name}: alpha: {e}"))?.clamp(0.0, 1.0),
+                    other => return Err(format!("{name}: unknown style key '{other}' (use color, width, alpha)")),
+                }
+            }
+        }
+        Some(v) => set_color(&mut st, v, name)?,
+        None => {}
+    }
+    let (wi, ai) = if fill { (usize::MAX, i + 1) } else { (i + 1, i + 2) };
+    if let Some(v) = a.get(wi).filter(|v| !matches!(v, Value::Nil)) {
+        st.width = Some(to_f(v).map_err(|e| format!("{name}: width: {e}"))?);
+    }
+    if let Some(v) = a.get(ai).filter(|v| !matches!(v, Value::Nil)) {
+        st.alpha = to_f(v).map_err(|e| format!("{name}: alpha: {e}"))?.clamp(0.0, 1.0);
+    }
+    if matches!(st.width, Some(w) if !(w > 0.0)) {
+        return Err(format!("{name}: width must be positive"));
+    }
+    Ok(st)
+}
+
+/// text(x, y, s, [size | {size,color,alpha,anchor}], [color], [anchor]) and the screen-fixed hud(...)
+fn text_item(it: &mut Interp, a: &[Value], name: &str, screen: bool) -> Res<()> {
+    arity(a, 3, 6, name)?;
+    let (x, y) = (num(a, 0, name)?, num(a, 1, name)?);
+    let s = a[2].display();
+    let mut size = 14.0;
+    let mut st = Style::default();
+    let mut anchor = Anchor::Left;
+    let parse_anchor = |v: &Value| -> Res<Anchor> {
+        match v {
+            Value::Str(t) if &**t == "left" => Ok(Anchor::Left),
+            Value::Str(t) if &**t == "center" || &**t == "middle" => Ok(Anchor::Center),
+            Value::Str(t) if &**t == "right" => Ok(Anchor::Right),
+            _ => Err(format!("{name}: anchor must be \"left\", \"center\" or \"right\"")),
+        }
+    };
+    match a.get(3) {
+        Some(Value::Map(m)) => {
+            for (k, v) in m.borrow().iter() {
+                match k.as_str() {
+                    "size" | "font_size" => size = to_f(v).map_err(|e| format!("{name}: size: {e}"))?,
+                    "color" | "colour" => set_color(&mut st, v, name)?,
+                    "alpha" | "opacity" => st.alpha = to_f(v).map_err(|e| format!("{name}: alpha: {e}"))?.clamp(0.0, 1.0),
+                    "anchor" | "align" => anchor = parse_anchor(v)?,
+                    other => return Err(format!("{name}: unknown key '{other}' (use size, color, alpha, anchor)")),
+                }
+            }
+        }
+        Some(Value::Nil) | None => {}
+        Some(v) => size = to_f(v).map_err(|e| format!("{name}: size: {e}"))?,
+    }
+    if let Some(v) = a.get(4) {
+        set_color(&mut st, v, name)?;
+    }
+    if let Some(v) = a.get(5) {
+        anchor = parse_anchor(v)?;
+    }
+    if !(size > 0.0 && size <= 2000.0) {
+        return Err(format!("{name}: size must be between 0 and 2000"));
+    }
+    it.scene.items.push(Item::Text { x, y, s, size, color: st.color, alpha: st.alpha, anchor, screen });
+    Ok(())
+}
+
+fn hsl_to_color(h: f64, s: f64, l: f64) -> Color {
+    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+    let h = h.rem_euclid(360.0) / 60.0;
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    let q = |v: f64| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color(q(r), q(g), q(b))
 }
 
 fn env_lookup(env: &crate::interp::EnvRef, n: &str) -> Lookup {
@@ -677,43 +777,123 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
         }
         // ---- graphing ----
         "plot" => {
-            arity(&a, 1, 2, name)?;
+            arity(&a, 1, 4, name)?;
             let fs = make_callables(&a[0], 1, "plot")?;
-            let color = color_arg(&a, 1, name)?;
+            let style = style_args(&a, 1, name, false)?;
             for f in fs {
-                it.scene.items.push(Item::Func { f, color });
+                it.scene.items.push(Item::Func { f, style });
             }
             Ok(Nil)
         }
         "points" => {
-            arity(&a, 1, 2, name)?;
+            arity(&a, 1, 4, name)?;
             let pts = pairs(&a[0], name)?;
-            let color = color_arg(&a, 1, name)?;
-            it.scene.items.push(Item::Points { pts, color });
+            let style = style_args(&a, 1, name, false)?;
+            it.scene.items.push(Item::Points { pts, style });
             Ok(Nil)
         }
         "line" => {
-            arity(&a, 4, 5, name)?;
+            arity(&a, 4, 7, name)?;
             let (x0, y0, x1, y1) = (num(&a, 0, name)?, num(&a, 1, name)?, num(&a, 2, name)?, num(&a, 3, name)?);
-            let color = color_arg(&a, 4, name)?;
-            it.scene.items.push(Item::Segment { a: (x0, y0), b: (x1, y1), color });
+            let style = style_args(&a, 4, name, false)?;
+            it.scene.items.push(Item::Segment { a: (x0, y0), b: (x1, y1), style });
             Ok(Nil)
         }
         "parametric" => {
-            arity(&a, 4, 5, name)?;
+            arity(&a, 4, 7, name)?;
             let fx = make_callable(&a[0], 1, "parametric")?;
             let fy = make_callable(&a[1], 1, "parametric")?;
             let (t0, t1) = (num(&a, 2, name)?, num(&a, 3, name)?);
-            let color = color_arg(&a, 4, name)?;
-            it.scene.items.push(Item::Param { fx, fy, t0, t1, color });
+            let style = style_args(&a, 4, name, false)?;
+            it.scene.items.push(Item::Param { fx, fy, t0, t1, style });
             Ok(Nil)
         }
         "implicit" => {
-            arity(&a, 1, 2, name)?;
+            arity(&a, 1, 4, name)?;
             let f = make_callable(&a[0], 2, "implicit")?;
-            let color = color_arg(&a, 1, name)?;
-            it.scene.items.push(Item::Implicit { f, color });
+            let style = style_args(&a, 1, name, false)?;
+            it.scene.items.push(Item::Implicit { f, style });
             Ok(Nil)
+        }
+        "region" => {
+            arity(&a, 1, 3, name)?;
+            let f = make_callable(&a[0], 2, "region")?;
+            let style = style_args(&a, 1, name, true)?;
+            it.scene.items.push(Item::Region { f, style });
+            Ok(Nil)
+        }
+        "text" => {
+            text_item(it, &a, name, false)?;
+            Ok(Nil)
+        }
+        "hud" => {
+            text_item(it, &a, name, true)?;
+            Ok(Nil)
+        }
+        "rgb" | "rgba" => {
+            let want = if name == "rgb" { 3 } else { 4 };
+            arity(&a, want, want, name)?;
+            let ch = |i: usize| num(&a, i, name).map(|v| v.round().clamp(0.0, 255.0) as u8);
+            let (r, g, b) = (ch(0)?, ch(1)?, ch(2)?);
+            if want == 3 {
+                Ok(Value::str(Color(r, g, b).hex()))
+            } else {
+                Ok(Value::str(format!("rgba({r},{g},{b},{})", num(&a, 3, name)?.clamp(0.0, 1.0))))
+            }
+        }
+        "hsl" => {
+            arity(&a, 3, 3, name)?;
+            Ok(Value::str(hsl_to_color(num(&a, 0, name)?, num(&a, 1, name)?, num(&a, 2, name)?).hex()))
+        }
+        "background" => {
+            arity(&a, 1, 1, name)?;
+            let mut st = Style::default();
+            set_color(&mut st, &a[0], name)?;
+            it.scene.background = st.color.ok_or("background: expected a colour")?;
+            Ok(Nil)
+        }
+        "ticks" => {
+            arity(&a, 1, 2, name)?;
+            let (which, on) = if a.len() == 1 { ("both".to_string(), a[0].truthy()) } else { (string(&a, 0, name)?, a[1].truthy()) };
+            match which.as_str() {
+                "x" => it.scene.show_xticks = on,
+                "y" => it.scene.show_yticks = on,
+                "both" | "xy" => {
+                    it.scene.show_xticks = on;
+                    it.scene.show_yticks = on;
+                }
+                other => return Err(format!("ticks: expected \"x\", \"y\" or \"both\", got '{other}'")),
+            }
+            Ok(Nil)
+        }
+        "axes" => {
+            arity(&a, 1, 1, name)?;
+            it.scene.show_axes = a[0].truthy();
+            Ok(Nil)
+        }
+        "slider" => {
+            arity(&a, 3, 5, name)?;
+            let n = string(&a, 0, name)?;
+            let (min, max) = (num(&a, 1, name)?, num(&a, 2, name)?);
+            if !(min < max) {
+                return Err("slider: need min < max".into());
+            }
+            let def = if a.len() >= 4 { num(&a, 3, name)? } else { min };
+            let step = if a.len() == 5 { num(&a, 4, name)? } else { 0.0 };
+            if !(step >= 0.0) {
+                return Err("slider: step must not be negative".into());
+            }
+            let mut v = it.slider_values.get(&n).copied().unwrap_or(def).clamp(min, max);
+            if step > 0.0 {
+                v = (min + ((v - min) / step).round() * step).clamp(min, max);
+            }
+            let d = SliderDef { name: n.clone(), min, max, value: v, step };
+            match it.sliders.iter_mut().find(|s| s.name == n) {
+                Some(s) => *s = d,
+                None => it.sliders.push(d),
+            }
+            it.globals.define(&n, Num(v));
+            Ok(Num(v))
         }
         "view" => {
             arity(&a, 4, 4, name)?;
@@ -736,7 +916,25 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
         }
         "grid" => {
             arity(&a, 1, 1, name)?;
-            it.scene.grid = a[0].truthy();
+            match &a[0] {
+                Value::Str(m) => {
+                    let (kind, xl, yl) = match &**m {
+                        "cartesian" | "rect" | "on" => (GridKind::Cartesian, false, false),
+                        "none" | "off" => (GridKind::None, it.scene.xlog, it.scene.ylog),
+                        "polar" => (GridKind::Polar, false, false),
+                        "log" | "loglog" => (GridKind::Cartesian, true, true),
+                        "logx" | "semilogx" => (GridKind::Cartesian, true, false),
+                        "logy" | "semilogy" => (GridKind::Cartesian, false, true),
+                        other => return Err(format!("grid: unknown mode '{other}' (use true, false, \"cartesian\", \"polar\", \"log\", \"logx\", \"logy\", \"none\")")),
+                    };
+                    it.scene.grid = kind;
+                    it.scene.xlog = xl;
+                    it.scene.ylog = yl;
+                }
+                v => {
+                    it.scene.grid = if v.truthy() { GridKind::Cartesian } else { GridKind::None };
+                }
+            }
             Ok(Nil)
         }
         _ => {
