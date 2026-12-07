@@ -12,7 +12,7 @@ const OTHERS: &[&str] = &[
     "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
     "remove_file", "input", "time", "random", "randint", "normal", "seed", "exit", "type", "assert", "min", "max", "log", "plot",
-    "points", "polygon", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
+    "points", "polygon", "image", "image_flat", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
     "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
 
@@ -828,6 +828,62 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
             let pts = pairs(&a[0], name)?;
             let style = style_args(&a, 1, name, false)?;
             it.scene.items.push(Item::Points { pts, style });
+            Ok(Nil)
+        }
+        "image" | "image_flat" => {
+            // image(rows, x0, y0, x1, y1, [cmap], [lo], [hi], [alpha], [smooth])
+            // image_flat(values, nx, x0, y0, x1, y1, ...): one flat list, nx values per row
+            let flat = name == "image_flat";
+            let o = if flat { 2 } else { 1 };
+            arity(&a, o + 4, o + 9, name)?;
+            let (mut vals, nx, ny);
+            if flat {
+                vals = Vec::new();
+                flatten_nums(&[a[0].clone()], &mut vals).map_err(|e| format!("{name}: {e}"))?;
+                let n = num(&a, 1, name)?;
+                if n < 1.0 || n.fract() != 0.0 || vals.len() % (n as usize) != 0 {
+                    return Err(format!("{name}: nx must divide the number of values ({})", vals.len()));
+                }
+                nx = n as usize;
+                ny = vals.len() / nx;
+            } else {
+                let Value::List(rows) = &a[0] else { return Err(format!("{name}: expected a list of rows (lists of numbers)")) };
+                let rows = rows.borrow();
+                ny = rows.len();
+                vals = Vec::new();
+                let mut w = 0;
+                for (r, row) in rows.iter().enumerate() {
+                    let Value::List(row) = row else { return Err(format!("{name}: row {r} is not a list")) };
+                    let row = row.borrow();
+                    if r == 0 {
+                        w = row.len();
+                    } else if row.len() != w {
+                        return Err(format!("{name}: all rows must have the same length"));
+                    }
+                    for v in row.iter() {
+                        vals.push(to_f(v).map_err(|e| format!("{name}: {e}"))?);
+                    }
+                }
+                nx = w;
+            }
+            if nx == 0 || ny == 0 {
+                return Err(format!("{name}: the grid is empty"));
+            }
+            let (x0, y0, x1, y1) = (num(&a, o, name)?, num(&a, o + 1, name)?, num(&a, o + 2, name)?, num(&a, o + 3, name)?);
+            let given = |i: usize| a.get(i).filter(|v| !matches!(v, Value::Nil));
+            let cmap = match given(o + 4) {
+                Some(Value::Str(s)) => s.to_string(),
+                Some(_) => return Err(format!("{name}: colour map must be a name")),
+                None => "viridis".to_string(),
+            };
+            if !crate::scene::colormap_known(&cmap) {
+                return Err(format!("{name}: unknown colour map '{cmap}' (viridis, inferno, hot, gray, blues, coolwarm)"));
+            }
+            let opt = |i: usize| -> Res<Option<f64>> { given(i).map(|v| to_f(v).map_err(|e| format!("{name}: {e}"))).transpose() };
+            let (lo, hi) = (opt(o + 5)?, opt(o + 6)?);
+            let alpha = opt(o + 7)?.unwrap_or(1.0).clamp(0.0, 1.0);
+            let smooth = given(o + 8).map_or(true, |v| v.truthy());
+            it.scene.items.push(Item::Image { vals, nx, ny, x0, y0, x1, y1, cmap, lo, hi, alpha, smooth });
             Ok(Nil)
         }
         "polygon" => {

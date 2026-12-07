@@ -144,12 +144,39 @@ pub enum Anchor {
     Right,
 }
 
+/// Colour maps for `image`: name -> control colours, interpolated linearly.
+const CMAPS: &[(&str, &[[u8; 3]])] = &[
+    ("viridis", &[[68, 1, 84], [70, 50, 127], [54, 92, 141], [39, 127, 142], [31, 161, 135], [74, 194, 109], [159, 218, 58], [253, 231, 37]]),
+    ("inferno", &[[0, 0, 4], [40, 11, 84], [101, 21, 110], [159, 42, 99], [212, 72, 66], [245, 125, 21], [250, 193, 39], [252, 255, 164]]),
+    ("hot", &[[0, 0, 0], [128, 0, 0], [255, 64, 0], [255, 180, 0], [255, 255, 128], [255, 255, 255]]),
+    ("gray", &[[0, 0, 0], [255, 255, 255]]),
+    ("blues", &[[247, 251, 255], [158, 202, 225], [66, 146, 198], [8, 81, 156], [8, 48, 107]]),
+    ("coolwarm", &[[59, 76, 192], [141, 176, 254], [221, 221, 221], [244, 154, 123], [180, 4, 38]]),
+];
+
+pub fn colormap_known(name: &str) -> bool {
+    CMAPS.iter().any(|(n, _)| *n == name)
+}
+
+/// Colour of `name` at `t` in [0, 1] (clamped). Unknown names give viridis.
+pub fn colormap(name: &str, t: f64) -> Color {
+    let pts = CMAPS.iter().find(|(n, _)| *n == name).map_or(CMAPS[0].1, |c| c.1);
+    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) } * (pts.len() - 1) as f64;
+    let i = (t.floor() as usize).min(pts.len() - 2);
+    let f = t - i as f64;
+    let m = |k: usize| (pts[i][k] as f64 * (1.0 - f) + pts[i + 1][k] as f64 * f).round() as u8;
+    Color(m(0), m(1), m(2))
+}
+
 pub enum Item {
     Func { f: Callable, style: Style },
     Param { fx: Callable, fy: Callable, t0: f64, t1: f64, style: Style },
     Points { pts: Vec<(f64, f64)>, style: Style },
     Segment { a: (f64, f64), b: (f64, f64), style: Style },
     /// Closed polygon: outline in `style`, interior filled (even-odd) with opacity `fill`.
+    /// Heat map: `vals` is row-major with `nx` columns, row 0 at `y0` (the bottom). The values are
+    /// mapped through `cmap` from `lo` to `hi` (default: their min and max).
+    Image { vals: Vec<f64>, nx: usize, ny: usize, x0: f64, y0: f64, x1: f64, y1: f64, cmap: String, lo: Option<f64>, hi: Option<f64>, alpha: f64, smooth: bool },
     Polygon { pts: Vec<(f64, f64)>, fill: f64, style: Style },
     Implicit { f: Callable, style: Style },
     /// Filled region where the 2-variable condition `f(x, y)` is true (non-zero).

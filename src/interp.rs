@@ -1178,4 +1178,31 @@ mod style_tests {
         }
         assert_eq!(it.scene.items.len(), 2);
     }
+
+    #[test]
+    fn image_heat_map() {
+        // 2 x 2 grid over [-4, 4]^2, row 0 at the bottom: bottom-left is the minimum (gray: black)
+        let mut it = run("image([[0, 1], [1, 0.5]], -4, -4, 4, 4, \"gray\", 0, 1, 1, false);");
+        let cv = paint(&layout(&mut it, V, 100, 100));
+        assert_eq!(pixel(&cv, 22, 77), (0, 0, 0), "bottom-left cell = lo");
+        assert_eq!(pixel(&cv, 77, 77), (255, 255, 255), "bottom-right cell = hi");
+        assert_eq!(pixel(&cv, 22, 22), (255, 255, 255), "top-left cell = hi");
+        let c = pixel(&cv, 77, 22);
+        assert!(c.0 > 120 && c.0 < 135, "top-right cell = 0.5 -> mid grey");
+        // nan cells are transparent; flat form agrees with the nested form
+        let mut it = run("image_flat([nan, 1, 1, nan], 2, -4, -4, 4, 4, \"gray\", 0, 1, 1, false);");
+        let cv = paint(&layout(&mut it, V, 100, 100));
+        assert_ne!(pixel(&cv, 22, 77), (0, 0, 0));
+        assert_eq!(pixel(&cv, 77, 77), (255, 255, 255));
+        let svg = crate::render::render_svg(&mut it);
+        assert!(svg.contains("fill=\"#ffffff\""));
+        // smooth sampling blends neighbours, and errors are reported
+        let mut it = run("image([[0, 1]], -4, -4, 4, 4, \"gray\", 0, 1);");
+        let cv = paint(&layout(&mut it, V, 100, 100));
+        assert!(pixel(&cv, 50, 50).0 > 100 && pixel(&cv, 50, 50).0 < 160);
+        let mut it = Interp::new();
+        assert!(it.run("image([[1, 2], [3]], 0, 0, 1, 1);").is_err());
+        assert!(it.run("image([[1]], 0, 0, 1, 1, \"nope\");").is_err());
+        assert!(it.run("image_flat([1, 2, 3], 2, 0, 0, 1, 1);").is_err());
+    }
 }

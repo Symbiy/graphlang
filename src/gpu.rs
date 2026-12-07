@@ -583,6 +583,9 @@ impl Gpu {
         if w == 0 || h == 0 || w > self.max_size || h > self.max_size {
             return Ok(None);
         }
+        if plan.prims.iter().any(|p| matches!(p, Prim::Image { .. })) {
+            return Ok(None); // heat maps are blitted by the CPU rasteriser
+        }
         self.paint_res(w, h)?;
         let (stroke, composite, fill, text, fbo, cov_fbo, cov_tex, mask_tex, atlas_tex) = {
             let p = self.paint.as_ref().unwrap();
@@ -674,6 +677,7 @@ impl Gpu {
                     self.set_color(fill, *color, *alpha);
                     self.draw_fullscreen();
                 }
+                Prim::Image { .. } => {}
                 Prim::Text { x, y, s, size, color, alpha, anchor } => {
                     use crate::font::{FONT_H, FONT_W};
                     let scale = (size / FONT_H as f64).max(0.05);

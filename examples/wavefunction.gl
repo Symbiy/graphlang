@@ -1,32 +1,56 @@
-` 2D wavefunction, step 1: free Gaussian packet on a grid.
+` 2D wavefunction, step 2: a box, a potential V(x, y) and a heat map of |psi|^2.
   Solves  i dpsi/dt = -1/2 (d2/dx2 + d2/dy2) psi + V psi   (hbar = m = 1)
   with the leapfrog (Visscher) scheme: psi = re + i*im, re and im live half a step apart,
-  which keeps the total probability constant. Hard walls at the edge of the box.
-  Brightness of the dots = probability density |psi|^2. `
+  which keeps the total probability constant.
+  Edit V(x, y) below to try other potentials. `
 
-let N = 41;                       // grid is N x N points
-let L = 10;                       // box is [-L, L] in x and y
+let N = 61;                       // grid is N x N points
+let L = 10;                       // grid covers [-L, L] in x and y
+let B = 8;                        // the box is [-B, B]; outside it psi is held at 0 (hard walls)
 let dx = 2 * L / (N - 1);
-let dt = 0.02;                    // must stay below dx*dx/2 for stability
-let sub = 4;
-let t = 0;                        // physics time (not the same as sim_time())                      // physics steps per drawn frame
+let dt = 0.02;                    // keep below 2 / (4/dx^2 + max V) for stability
+let sub = 3;                      // physics steps per drawn frame
+let t = 0;                        // physics time
+let gain = slider(0.3, 5, 1);     // brightness of the heat map
 
-let re = fill(N * N, 0);          // flat arrays: cell (i, j) is index i*N + j
-let im = fill(N * N, 0);
-let V  = fill(N * N, 0);          // potential, all zero for now
+// ---- the potential: a double-slit wall (V = 6) at x = 2..2.6 with two slits ----
+fn Vf(x, y) {
+    if x > 2 and x < 2.6 {
+        if abs(y) > 1 and abs(y) < 2.2 { return 0; }
+        return 6;
+    }
+    return 0;
+}
 
 fn gx(i) { return -L + i * dx; }
 
-// Gaussian packet at (-4, 0) moving right with momentum k = 2
+let re = fill(N * N, 0);          // flat arrays, row-major: cell (column i, row j) is j*N + i
+let im = fill(N * N, 0);
+let V = fill(N * N, 0);
+let wall = fill(N * N, 0);        // 1 outside the box
+let Vshow = fill(N * N, nan);     // potential for the overlay (nan = transparent)
+for j in range(0, N) {
+    for i in range(0, N) {
+        let n = j * N + i;
+        V[n] = Vf(gx(i), gx(j));
+        if abs(gx(i)) > B or abs(gx(j)) > B { wall[n] = 1; }
+        if V[n] > 0 and wall[n] == 0 { Vshow[n] = V[n]; }
+    }
+}
+
+// Gaussian packet at (-4, 0) moving right with momentum k0
 let sigma = 1.2;
 let k0 = 2;
-for i in range(0, N) {
-    for j in range(0, N) {
-        let x = gx(i) + 4;
-        let y = gx(j);
-        let g = exp(-(x * x + y * y) / (4 * sigma * sigma));
-        re[i * N + j] = g * cos(k0 * gx(i));
-        im[i * N + j] = g * sin(k0 * gx(i));
+for j in range(0, N) {
+    for i in range(0, N) {
+        let n = j * N + i;
+        if wall[n] == 0 {
+            let x = gx(i) + 4;
+            let y = gx(j);
+            let g = exp(-(x * x + y * y) / (4 * sigma * sigma));
+            re[n] = g * cos(k0 * gx(i));
+            im[n] = g * sin(k0 * gx(i));
+        }
     }
 }
 
@@ -35,45 +59,39 @@ fn norm() {
     for n in range(0, N * N) { s += re[n] * re[n] + im[n] * im[n]; }
     return s * dx * dx;
 }
-// scale so that the total probability is 1
-let s0 = 1 / sqrt(norm());
+let s0 = 1 / sqrt(norm());        // total probability = 1
 for n in range(0, N * N) { re[n] = re[n] * s0; im[n] = im[n] * s0; }
 
-fn lap(a, i, j) {                 // 5-point Laplacian
-    let n = i * N + j;
+fn lap(a, n) {                    // 5-point Laplacian
     return (a[n - N] + a[n + N] + a[n - 1] + a[n + 1] - 4 * a[n]) / (dx * dx);
 }
 
 fn evolve() {
-    for i in range(1, N - 1) {
-        for j in range(1, N - 1) {
-            let n = i * N + j;
-            re[n] = re[n] + dt * (-0.5 * lap(im, i, j) + V[n] * im[n]);
+    for j in range(1, N - 1) {
+        for i in range(1, N - 1) {
+            let n = j * N + i;
+            if wall[n] == 0 { re[n] = re[n] + dt * (-0.5 * lap(im, n) + V[n] * im[n]); }
         }
     }
-    for i in range(1, N - 1) {
-        for j in range(1, N - 1) {
-            let n = i * N + j;
-            im[n] = im[n] - dt * (-0.5 * lap(re, i, j) + V[n] * re[n]);
+    for j in range(1, N - 1) {
+        for i in range(1, N - 1) {
+            let n = j * N + i;
+            if wall[n] == 0 { im[n] = im[n] - dt * (-0.5 * lap(re, n) + V[n] * re[n]); }
         }
     }
 }
 
-// density -> 5 brightness levels, one points() item per level
-let peak = 0.12;                  // density that gets full brightness
+let peak = 0.11;                  // density that gets the brightest colour at gain 1
+let ext = L + dx / 2;             // the image covers the cells, edge to edge
+
 fn show() {
-    let a = [[], [], [], [], []];
-    for i in range(0, N) {
-        for j in range(0, N) {
-            let n = i * N + j;
-            let d = (re[n] * re[n] + im[n] * im[n]) / peak;
-            let lvl = floor(min(d, 0.999) * 5);
-            if d > 0.02 { push(a[lvl], [gx(i), gx(j)]); }
-        }
+    let d = fill(N * N, nan);
+    for n in range(0, N * N) {
+        if wall[n] == 0 { d[n] = re[n] * re[n] + im[n] * im[n]; }
     }
-    for lvl in range(0, 5) {
-        if len(a[lvl]) > 0 { points(a[lvl], rgb(40, 120, 255), 4.4, (lvl + 1) / 5); }
-    }
+    image_flat(d, N, -ext, -ext, ext, ext, "inferno", 0, peak / gain);
+    image_flat(Vshow, N, -ext, -ext, ext, ext, "gray", 0, 8, 0.55, false);   // the potential, grey
+    let b = polygon([[-B, -B], [B, -B], [B, B], [-B, B]], "white", 0, 2);    // the box
 }
 
 fn step(dt_real) {
@@ -82,7 +100,9 @@ fn step(dt_real) {
     hud(10, 10, "t = " + format("{.2}", t) + "   total probability = " + format("{.4}", norm()), 14);
 }
 
-title("2D wavefunction - step 1");
-view(-L - 1, L + 1, -L - 1, L + 1);
+title("2D wavefunction - step 2");
+background("#05050a");
+grid("none");
+view(-16.5, 16.5, -11, 11);        // 3:2, like the default window, so the box is not stretched
 lock_view(true);
-ticker(step, 30);
+ticker(step, 20);

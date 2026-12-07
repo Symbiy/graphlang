@@ -12,6 +12,9 @@ pub enum Prim {
     Dots { pts: Vec<(f64, f64)>, color: Color, r: f64, alpha: f64 },
     /// One byte per pixel (`w * h`), non-zero where the region is filled.
     Fill { mask: Vec<u8>, color: Color, alpha: f64 },
+    /// Heat map covering the pixel rectangle `(x0, y0)-(x1, y1)` (y0 is the top): `nx * ny` RGB
+    /// cells, row 0 at the bottom; cells that are not finite are `None`-transparent (`ok == 0`).
+    Image { x0: f64, y0: f64, x1: f64, y1: f64, nx: usize, ny: usize, rgb: Vec<u8>, ok: Vec<u8>, alpha: f64, smooth: bool },
     /// `(x, y)` is the vertical centre of the text; `anchor` says what `x` refers to.
     Text { x: f64, y: f64, s: String, size: f64, color: Color, alpha: f64, anchor: Anchor },
 }
@@ -248,6 +251,25 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Prim> {
             Item::Segment { a, b, style } => {
                 let pts = vec![(map.px(a.0), map.py(a.1)), (map.px(b.0), map.py(b.1))];
                 out.push(Prim::Line { pts, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
+            }
+            Item::Image { vals, nx, ny, x0, y0, x1, y1, cmap, lo, hi, alpha, smooth } => {
+                let fin = vals.iter().copied().filter(|v| v.is_finite());
+                let mn = fin.clone().fold(f64::INFINITY, f64::min);
+                let mx = fin.fold(f64::NEG_INFINITY, f64::max);
+                let (lo, hi) = (lo.unwrap_or(mn), hi.unwrap_or(mx));
+                let span = if hi > lo { hi - lo } else { 1.0 };
+                let mut rgb = Vec::with_capacity(vals.len() * 3);
+                let mut ok = Vec::with_capacity(vals.len());
+                for v in vals {
+                    let c = crate::scene::colormap(cmap, (v - lo) / span);
+                    rgb.extend_from_slice(&[c.0, c.1, c.2]);
+                    ok.push(v.is_finite() as u8);
+                }
+                let (ax, bx) = (map.px(*x0), map.px(*x1));
+                let (ay, by) = (map.py(*y1), map.py(*y0));
+                if [ax, bx, ay, by].iter().all(|v| v.is_finite()) {
+                    out.push(Prim::Image { x0: ax, y0: ay, x1: bx, y1: by, nx: *nx, ny: *ny, rgb, ok, alpha: *alpha, smooth: *smooth });
+                }
             }
             Item::Polygon { pts, fill, style } => {
                 let px: Vec<(f64, f64)> = pts.iter().map(|p| (map.px(p.0), map.py(p.1))).collect();
@@ -585,6 +607,21 @@ pub fn render_svg(it: &mut Interp) -> String {
                     s += &format!("<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{}\" fill=\"{}\" fill-opacity=\"{}\"/>\n", x, y, r, color.hex(), alpha);
                 }
             }
+            Prim::Image { x0, y0, x1, y1, nx, ny, rgb, ok, alpha, .. } => {
+                let (cw, ch) = ((x1 - x0) / *nx as f64, (y1 - y0) / *ny as f64);
+                s += &format!("<g fill-opacity=\"{alpha}\" shape-rendering=\"crispEdges\">\n");
+                for r in 0..*ny {
+                    for c in 0..*nx {
+                        let i = r * nx + c;
+                        if ok[i] != 0 {
+                            // row 0 is the bottom row
+                            let y = y0 + (*ny - 1 - r) as f64 * ch;
+                            s += &format!("<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"#{:02x}{:02x}{:02x}\"/>\n", x0 + c as f64 * cw, y, cw + 0.5, ch + 0.5, rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+                        }
+                    }
+                }
+                s += "</g>\n";
+            }
             Prim::Fill { mask, color, alpha } => {
                 s += &format!("<g fill=\"{}\" fill-opacity=\"{}\" shape-rendering=\"crispEdges\">\n", color.hex(), alpha);
                 for y in 0..plan.h {
@@ -712,6 +749,60 @@ impl Canvas {
         self.seg_cov(p, p, r * 2.0, |x, y, cov| hits.push((x, y, cov)));
         for (x, y, cov) in hits {
             self.blend(x, y, c, cov * alpha);
+        }
+    }
+    /// Heat map: nearest-cell or bilinear sampling of an `nx * ny` RGB grid (row 0 at the bottom).
+    fn draw_image(&mut self, r: (f64, f64, f64, f64), n: (usize, usize), rgb: &[u8], ok: &[u8], alpha: f64, smooth: bool) {
+        let (nx, ny) = n;
+        let (x0, y0, x1, y1) = r;
+        if nx == 0 || ny == 0 || x1 == x0 || y1 == y0 {
+            return;
+        }
+        let (px0, px1) = (x0.min(x1).floor().max(0.0) as usize, (x0.max(x1).ceil().min(self.w as f64)).max(0.0) as usize);
+        let (py0, py1) = (y0.min(y1).floor().max(0.0) as usize, (y0.max(y1).ceil().min(self.h as f64)).max(0.0) as usize);
+        for py in py0..py1 {
+            let v = (py as f64 + 0.5 - y0) / (y1 - y0); // 0 at the top
+            if !(0.0..1.0).contains(&v) {
+                continue;
+            }
+            let fy = (1.0 - v) * ny as f64; // cell coordinate, row 0 at the bottom
+            for px in px0..px1 {
+                let u = (px as f64 + 0.5 - x0) / (x1 - x0);
+                if !(0.0..1.0).contains(&u) {
+                    continue;
+                }
+                let fx = u * nx as f64;
+                let cell = |c: usize, r: usize| (r.min(ny - 1) * nx + c.min(nx - 1)) as usize;
+                let col = if smooth {
+                    // bilinear between cell centres
+                    let (gx, gy) = ((fx - 0.5).max(0.0), (fy - 0.5).max(0.0));
+                    let (ix, iy) = (gx.floor() as usize, gy.floor() as usize);
+                    let (tx, ty) = (gx - ix as f64, gy - iy as f64);
+                    let idx = [cell(ix, iy), cell(ix + 1, iy), cell(ix, iy + 1), cell(ix + 1, iy + 1)];
+                    let wts = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+                    let mut wsum = 0.0;
+                    let mut acc = [0.0f64; 3];
+                    for (i, wt) in idx.iter().zip(wts) {
+                        if ok[*i] != 0 {
+                            wsum += wt;
+                            for k in 0..3 {
+                                acc[k] += rgb[i * 3 + k] as f64 * wt;
+                            }
+                        }
+                    }
+                    if wsum <= 0.0 {
+                        continue;
+                    }
+                    Color((acc[0] / wsum).round() as u8, (acc[1] / wsum).round() as u8, (acc[2] / wsum).round() as u8)
+                } else {
+                    let i = cell(fx as usize, fy as usize);
+                    if ok[i] == 0 {
+                        continue;
+                    }
+                    Color(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2])
+                };
+                self.blend(px, py, col, alpha);
+            }
         }
     }
     fn fill_mask(&mut self, mask: &[u8], c: Color, alpha: f64) {
@@ -843,6 +934,7 @@ pub fn paint(plan: &Plan) -> Canvas {
                 }
             }
             Prim::Fill { mask, color, alpha } => cv.fill_mask(mask, *color, *alpha),
+            Prim::Image { x0, y0, x1, y1, nx, ny, rgb, ok, alpha, smooth } => cv.draw_image((*x0, *y0, *x1, *y1), (*nx, *ny), rgb, ok, *alpha, *smooth),
             Prim::Text { x, y, s, size, color, alpha, anchor } => cv.text_sized(*x, *y, s, *size, *color, *alpha, *anchor),
         }
     }
