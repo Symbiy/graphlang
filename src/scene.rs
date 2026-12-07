@@ -149,6 +149,8 @@ pub enum Item {
     Param { fx: Callable, fy: Callable, t0: f64, t1: f64, style: Style },
     Points { pts: Vec<(f64, f64)>, style: Style },
     Segment { a: (f64, f64), b: (f64, f64), style: Style },
+    /// Closed polygon: outline in `style`, interior filled (even-odd) with opacity `fill`.
+    Polygon { pts: Vec<(f64, f64)>, fill: f64, style: Style },
     Implicit { f: Callable, style: Style },
     /// Filled region where the 2-variable condition `f(x, y)` is true (non-zero).
     Region { f: Callable, style: Style },

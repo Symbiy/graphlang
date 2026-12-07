@@ -16,6 +16,34 @@ pub enum Prim {
     Text { x: f64, y: f64, s: String, size: f64, color: Color, alpha: f64, anchor: Anchor },
 }
 
+/// Even-odd scanline fill of a polygon given in pixel space, sampled at pixel centres.
+pub fn poly_mask(pts: &[(f64, f64)], w: usize, h: usize) -> Vec<u8> {
+    let mut m = vec![0u8; w * h];
+    let n = pts.len();
+    let mut xs: Vec<f64> = Vec::new();
+    for row in 0..h {
+        let y = row as f64 + 0.5;
+        xs.clear();
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            if (a.1 <= y) != (b.1 <= y) {
+                xs.push(a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0));
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for pair in xs.chunks_exact(2) {
+            let lo = (pair[0] - 0.5).ceil().max(0.0) as usize;
+            let hi = ((pair[1] - 0.5).floor() + 1.0).clamp(0.0, w as f64) as usize;
+            for c in lo..hi.max(lo) {
+                if c < w {
+                    m[row * w + c] = 1;
+                }
+            }
+        }
+    }
+    m
+}
+
 pub struct Plan {
     pub w: usize,
     pub h: usize,
@@ -220,6 +248,19 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Prim> {
             Item::Segment { a, b, style } => {
                 let pts = vec![(map.px(a.0), map.py(a.1)), (map.px(b.0), map.py(b.1))];
                 out.push(Prim::Line { pts, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
+            }
+            Item::Polygon { pts, fill, style } => {
+                let px: Vec<(f64, f64)> = pts.iter().map(|p| (map.px(p.0), map.py(p.1))).collect();
+                if px.len() >= 3 && px.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+                    if *fill > 0.0 {
+                        out.push(Prim::Fill { mask: poly_mask(&px, w as usize, h as usize), color: pick(style, 0), alpha: *fill });
+                    }
+                    let mut ring = px.clone();
+                    ring.push(px[0]);
+                    out.push(Prim::Line { pts: ring, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
+                } else if px.len() >= 2 {
+                    out.push(Prim::Line { pts: px, color: pick(style, 0), width: style.width.unwrap_or(LINE_W), alpha: style.alpha });
+                }
             }
             Item::Implicit { f, style } => {
                 let mut gx = ((w / 4) as usize).max(8);

@@ -1131,4 +1131,51 @@ mod style_tests {
         }
         assert!(Interp::new().run("randint(5, 1);").is_err());
     }
+
+    #[test]
+    fn polygon_fills_outlines_and_validates() {
+        let mut it = run("polygon([[-3, -3], [3, -3], [3, 3], [-3, 3]], \"blue\", 1, 2);");
+        assert!(matches!(it.scene.items[0], Item::Polygon { fill, .. } if fill == 1.0));
+        let plan = layout(&mut it, V, 100, 100);
+        assert!(plan.prims.iter().any(|p| matches!(p, Prim::Fill { .. })));
+        let cv = paint(&plan);
+        // inside (off the grid lines) is filled blue, outside is background
+        assert_eq!(pixel(&cv, 50, 44), (45, 112, 179));
+        assert_ne!(pixel(&cv, 5, 44), (45, 112, 179));
+        // concave star-shaped polygon: the notch stays empty
+        let mut it = run("polygon([[-4,-4],[4,-4],[4,4],[0,0],[-4,4]], \"red\", 1);");
+        let cv = paint(&layout(&mut it, V, 100, 100));
+        assert_eq!(pixel(&cv, 15, 25), (199, 68, 64));
+        assert_ne!(pixel(&cv, 55, 15), (199, 68, 64), "the notch stays empty");
+        // fill 0 = outline only
+        let mut it = run("polygon([[-3,-3],[3,-3],[0,3]], \"blue\", 0);");
+        assert!(!layout(&mut it, V, 100, 100).prims.iter().any(|p| matches!(p, Prim::Fill { .. })));
+        let mut it = Interp::new();
+        assert!(it.run("polygon(5);").is_err());
+        assert!(it.run("polygon([[0,0],[1,1],[1,0]], \"red\", 0.5, -1);").is_err());
+    }
+
+    #[test]
+    fn polygon_module_geometry() {
+        let dir = std::env::temp_dir().join("gl_polygon_mod_test");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::copy("examples/lib/polygon.gl", dir.join("lib/polygon.gl")).unwrap();
+        let mut it = Interp::new();
+        it.base_dir = dir;
+        it.run("import \"lib/polygon\" as poly;
+            let tri = [[0, 0], [4, 0], [0, 3]];
+            let ok = poly.area(tri) == 6 and poly.perimeter(tri) == 12 and poly.inside(tri, 1, 1) and not poly.inside(tri, 3, 3);
+            let c = poly.centroid(tri);
+            let ok2 = abs(c[0] - 4 / 3) < 1e-9 and abs(c[1] - 1) < 1e-9;
+            let hex = poly.regular(6, 0, 0, 1, 0);
+            let ok3 = len(hex) == 6 and abs(poly.area(hex) - 3 * sqrt(3) / 2) < 1e-9;
+            let moved = poly.translate(tri, 1, 1);
+            let ok4 = moved[0][0] == 1 and abs(poly.area(poly.scale(tri, 2, 0, 0)) - 24) < 1e-9 and abs(poly.area(poly.rotate(tri, 1, 2, 2)) - 6) < 1e-9;
+            poly.draw(poly.star(5, 0, 0, 2, 1, 0), \"red\", 0.5);
+            poly.draw_regular(5, 0, 0, 1, \"blue\");").unwrap();
+        for k in ["ok", "ok2", "ok3", "ok4"] {
+            assert!(it.globals.get(k).unwrap().truthy(), "{k}");
+        }
+        assert_eq!(it.scene.items.len(), 2);
+    }
 }

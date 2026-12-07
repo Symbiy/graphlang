@@ -1,0 +1,13 @@
+` Polygons: the built-in polygon(points, color, fill_alpha, width) and the polygon.gl module `
+import "lib/polygon" as poly;
+
+polygon([[-6, -3], [-3, -3], [-4.5, 0]], "crimson");                 // default fill 0.4
+polygon(poly.rect(-2, -3, 1, 0), "royalblue", 0.2, 4);
+poly.draw(poly.regular(6, 4.5, -1.5, 1.8, 0), "seagreen", 0.5);
+poly.draw(poly.star(5, 0, 3, 2.2, 0.9, pi / 2), "orange", 0.6);
+polygon(poly.rotate(poly.rect(-6, 2, -4, 3), 0.5, -5, 2.5), "purple", 0);   // outline only
+
+let tri = [[0, 0], [4, 0], [0, 3]];
+print("area", poly.area(tri), "perimeter", poly.perimeter(tri), "centroid", poly.centroid(tri));
+print("inside (1,1):", poly.inside(tri, 1, 1), " inside (3,3):", poly.inside(tri, 3, 3));
+view(-8, 8, -5, 6);

@@ -593,6 +593,23 @@ impl Session {
                         self.repaint = true;
                         return false;
                     }
+                    0x7a | 0x5a if ctrl && self.focus == Focus::Editor => {
+                        let did = if state & 1 != 0 { self.ed.redo() } else { self.ed.undo() };
+                        if did {
+                            self.note = None;
+                            self.run_pending = Some(true);
+                        }
+                        self.repaint = true;
+                        return false;
+                    }
+                    0x79 | 0x59 if ctrl && self.focus == Focus::Editor => {
+                        if self.ed.redo() {
+                            self.note = None;
+                            self.run_pending = Some(true);
+                        }
+                        self.repaint = true;
+                        return false;
+                    }
                     0xffc3 => {
                         self.st.paused = !self.st.paused;
                         self.last_tick = Instant::now();
@@ -1114,5 +1131,36 @@ mod tests {
         let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         let png = crate::render::encode_png(s.st.w as usize, s.st.h as usize, &rgb);
         std::fs::write(std::env::temp_dir().join("graphlang_sliders_frame.png"), png).unwrap();
+    }
+
+    #[test]
+    fn ctrl_z_and_ctrl_y_undo_and_redo_with_live_rerun() {
+        let mut s = Session::new(None, "plot x;".into());
+        s.update();
+        let type_str = |s: &mut Session, t: &str| {
+            for c in t.chars() {
+                s.on_event(Event::Key { sym: c as u32, pressed: true, state: 0 });
+            }
+        };
+        s.ed.cy = 0;
+        s.ed.cx = 7;
+        type_str(&mut s, " plot 2*x;");
+        s.update();
+        assert_eq!(s.cur.scene.items.len(), 2);
+        s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 4 });
+        s.update();
+        s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 4 });
+        s.update();
+        assert!(s.ed.text().len() < "plot x; plot 2*x;".len());
+        for _ in 0..10 {
+            s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 4 });
+        }
+        s.update();
+        assert_eq!(s.ed.text(), "plot x;");
+        assert_eq!(s.cur.scene.items.len(), 1, "the graph follows the undo");
+        s.on_event(Event::Key { sym: 'y' as u32, pressed: true, state: 4 });
+        s.on_event(Event::Key { sym: 'Z' as u32, pressed: true, state: 5 }); // Ctrl+Shift+Z
+        s.update();
+        assert!(s.ed.text().len() > "plot x;".len());
     }
 }

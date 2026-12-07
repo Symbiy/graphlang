@@ -24,7 +24,28 @@ pub struct Editor {
     pub left: usize,
     /// Other end of the selection (row, col); the cursor is the moving end.
     pub anchor: Option<(usize, usize)>,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
+    group: Option<Group>,
 }
+
+/// Text and cursor at one moment, for undo/redo.
+#[derive(Clone)]
+struct Snap {
+    lines: Vec<Vec<char>>,
+    cx: usize,
+    cy: usize,
+}
+
+/// Consecutive edits of the same kind form one undo step (typing a word, a run of backspaces).
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Typing,
+    Deleting,
+    Other,
+}
+
+const UNDO_LIMIT: usize = 500;
 
 const KEYWORDS: &[&str] = &[
     "let", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "plot", "import", "true", "false", "nil",
@@ -36,7 +57,51 @@ impl Editor {
         if lines.is_empty() {
             lines.push(Vec::new());
         }
-        Editor { lines, cx: 0, cy: 0, top: 0, left: 0, anchor: None }
+        Editor { lines, cx: 0, cy: 0, top: 0, left: 0, anchor: None, undo: Vec::new(), redo: Vec::new(), group: None }
+    }
+
+    fn snap(&self) -> Snap {
+        Snap { lines: self.lines.clone(), cx: self.cx, cy: self.cy }
+    }
+
+    /// Call before changing the text: remembers the current state unless this edit continues the
+    /// previous undo step. A new edit discards the redo history.
+    fn record(&mut self, kind: Group) {
+        let continues = kind != Group::Other && self.group == Some(kind);
+        self.group = Some(kind);
+        if continues || self.undo.last().is_some_and(|s| s.lines == self.lines) {
+            return;
+        }
+        self.undo.push(self.snap());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn restore(&mut self, s: Snap) {
+        self.lines = s.lines;
+        self.cy = s.cy.min(self.lines.len() - 1);
+        self.cx = s.cx.min(self.lines[self.cy].len());
+        self.anchor = None;
+        self.group = None;
+    }
+
+    /// Undo the last edit step. Returns false when there is nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(s) = self.undo.pop() else { return false };
+        let now = self.snap();
+        self.redo.push(now);
+        self.restore(s);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(s) = self.redo.pop() else { return false };
+        let now = self.snap();
+        self.undo.push(now);
+        self.restore(s);
+        true
     }
 
     pub fn text(&self) -> String {
@@ -109,6 +174,7 @@ impl Editor {
         let sel = self.selection();
         self.anchor = None;
         let Some((s, e)) = sel else { return false };
+        self.record(Group::Other);
         if s.0 == e.0 {
             self.lines[s.0].drain(s.1..e.1);
         } else {
@@ -123,6 +189,7 @@ impl Editor {
     }
 
     pub fn select_all(&mut self) {
+        self.group = None;
         self.anchor = Some((0, 0));
         self.cy = self.lines.len() - 1;
         self.cx = self.lines[self.cy].len();
@@ -150,6 +217,7 @@ impl Editor {
     }
 
     fn begin_move(&mut self, shift: bool) {
+        self.group = None;
         if shift {
             if self.anchor.is_none() {
                 self.anchor = Some((self.cy, self.cx));
@@ -160,6 +228,15 @@ impl Editor {
     }
 
     pub fn insert(&mut self, c: char) {
+        self.record(if self.selection().is_some() { Group::Other } else { Group::Typing });
+        self.insert_raw(c);
+        // a space or punctuation ends the undo step, so undo works word by word
+        if !(c.is_alphanumeric() || c == '_') && self.group == Some(Group::Typing) {
+            self.group = None;
+        }
+    }
+
+    fn insert_raw(&mut self, c: char) {
         self.delete_selection();
         // typing '}' on an otherwise blank, indented line dedents one level
         if c == '}' {
@@ -175,6 +252,7 @@ impl Editor {
 
     /// Insert pasted text at the cursor (replacing any selection). No auto-indent; tabs become 4 spaces.
     pub fn insert_text(&mut self, text: &str) {
+        self.record(Group::Other);
         self.delete_selection();
         let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
         let mut parts = text.split('\n');
@@ -191,6 +269,7 @@ impl Editor {
     }
 
     pub fn newline(&mut self) {
+        self.record(Group::Other);
         self.delete_selection();
         let line = &self.lines[self.cy];
         let mut indent = line.iter().take_while(|c| **c == ' ').count().min(self.cx);
@@ -207,9 +286,11 @@ impl Editor {
     }
 
     pub fn backspace(&mut self) {
-        if self.delete_selection() {
+        if self.selection().is_some() {
+            self.delete_selection();
             return;
         }
+        self.record(Group::Deleting);
         if self.cx > 0 {
             self.cx -= 1;
             self.lines[self.cy].remove(self.cx);
@@ -222,9 +303,11 @@ impl Editor {
     }
 
     pub fn delete(&mut self) {
-        if self.delete_selection() {
+        if self.selection().is_some() {
+            self.delete_selection();
             return;
         }
+        self.record(Group::Deleting);
         if self.cx < self.lines[self.cy].len() {
             self.lines[self.cy].remove(self.cx);
         } else if self.cy + 1 < self.lines.len() {
@@ -234,9 +317,10 @@ impl Editor {
     }
 
     pub fn tab(&mut self) {
+        self.record(Group::Other);
         let n = 4 - self.cx % 4;
         for _ in 0..n {
-            self.insert(' ');
+            self.insert_raw(' ');
         }
     }
 
@@ -254,6 +338,7 @@ impl Editor {
     /// Mouse press: place the cursor and start a possible drag selection.
     pub fn click(&mut self, x: i64, y: i64) {
         let (r, c) = self.pos_at(x, y);
+        self.group = None;
         self.cy = r;
         self.cx = c;
         self.anchor = Some((r, c));
@@ -670,5 +755,61 @@ mod tests {
         e.insert_text("!");
         assert_eq!(e.text(), "!|X\nY    Z\nWcd");
         assert_eq!(e.selected_text(), "");
+    }
+
+    #[test]
+    fn undo_redo_groups_words_and_survives_selection_edits() {
+        let mut e = Editor::new("");
+        for c in "abc def".chars() {
+            e.handle_key(c as u32, false);
+        }
+        assert_eq!(e.text(), "abc def");
+        assert!(e.undo());
+        assert_eq!(e.text(), "abc ", "undo removes the last word");
+        assert!(e.undo());
+        assert_eq!(e.text(), "");
+        assert!(!e.undo(), "nothing left");
+        assert!(e.redo());
+        assert_eq!(e.text(), "abc ");
+        assert!(e.redo());
+        assert_eq!(e.text(), "abc def");
+        assert!(!e.redo());
+        // a new edit discards redo
+        e.undo();
+        e.handle_key('X' as u32, false);
+        assert!(!e.redo());
+        assert_eq!(e.text(), "abc X");
+        // runs of backspace are one step; newline, tab and paste are their own steps
+        let mut e = Editor::new("hello world");
+        e.cx = 11;
+        for _ in 0..5 {
+            e.handle_key(0xff08, false);
+        }
+        assert_eq!(e.text(), "hello ");
+        e.undo();
+        assert_eq!(e.text(), "hello world");
+        assert_eq!(e.cx, 11, "cursor is restored too");
+        e.handle_key(0xff0d, false);
+        e.handle_key(0xff09, false);
+        e.undo();
+        e.undo();
+        assert_eq!(e.text(), "hello world");
+        e.insert_text("a\nb");
+        assert_eq!(e.lines.len(), 2);
+        e.undo();
+        assert_eq!(e.text(), "hello world");
+        // replacing a selection is one step, undo brings the selection text back
+        e.select_all();
+        e.handle_key('Q' as u32, false);
+        assert_eq!(e.text(), "Q");
+        e.undo();
+        assert_eq!(e.text(), "hello world");
+        // moving the cursor starts a new group
+        let mut e = Editor::new("");
+        e.handle_key('a' as u32, false);
+        e.handle_key(0xff51, false);
+        e.handle_key('b' as u32, false);
+        e.undo();
+        assert_eq!(e.text(), "a");
     }
 }

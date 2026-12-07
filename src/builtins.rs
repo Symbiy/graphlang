@@ -12,7 +12,7 @@ const OTHERS: &[&str] = &[
     "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
     "remove_file", "input", "time", "random", "randint", "normal", "seed", "exit", "type", "assert", "min", "max", "log", "plot",
-    "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
+    "points", "polygon", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
     "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
 
@@ -828,6 +828,25 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
             let pts = pairs(&a[0], name)?;
             let style = style_args(&a, 1, name, false)?;
             it.scene.items.push(Item::Points { pts, style });
+            Ok(Nil)
+        }
+        "polygon" => {
+            // polygon(points, [color], [fill_alpha = 0.4], [width])
+            arity(&a, 1, 4, name)?;
+            let pts = pairs(&a[0], name)?;
+            let mut style = style_args(&a[..a.len().min(2)], 1, name, true)?;
+            let fill = match a.get(2) {
+                Some(v) if !matches!(v, Value::Nil) => to_f(v).map_err(|e| format!("{name}: fill: {e}"))?.clamp(0.0, 1.0),
+                _ => 0.4,
+            };
+            if let Some(v) = a.get(3).filter(|v| !matches!(v, Value::Nil)) {
+                let w = to_f(v).map_err(|e| format!("{name}: width: {e}"))?;
+                if !(w > 0.0) {
+                    return Err(format!("{name}: width must be positive"));
+                }
+                style.width = Some(w);
+            }
+            it.scene.items.push(Item::Polygon { pts, fill, style });
             Ok(Nil)
         }
         "line" => {
