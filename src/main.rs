@@ -5,20 +5,27 @@ use std::path::PathBuf;
 const HELP: &str = "GraphLang - a graphing programming language
 
 USAGE:
-  gl run <file.gl> [--svg out.svg] [--png out.png] [--size WxH]
+  gl run <file.gl> [--svg out.svg] [--png out.png] [--size WxH] [--no-window]
   gl build <file.gl> -o <output>     make a standalone executable
   gl repl                            interactive prompt
   gl --help";
 
-fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_stem: &str) -> Result<(), String> {
+fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_stem: &str, allow_window: bool) -> Result<(), String> {
     if it.scene.items.is_empty() {
         return Ok(());
     }
     let (mut svg, png) = (svg, png);
     if svg.is_none() && png.is_none() {
-        // No window backend is compiled into this build; fall back to a file.
+        #[cfg(unix)]
+        if allow_window && graphlang::x11::Window::display_available() {
+            match graphlang::gui::run(it) {
+                Ok(()) => return Ok(()),
+                Err(e) => eprintln!("note: could not open a window ({e}); writing the graph to a file instead"),
+            }
+        } else {
+            eprintln!("note: no window available (is DISPLAY set?); writing the graph to a file instead");
+        }
         svg = Some(PathBuf::from(format!("{default_stem}.svg")));
-        eprintln!("note: no window backend in this build; writing the graph to a file instead");
     }
     if let Some(p) = svg {
         std::fs::write(&p, render::render_svg(it)).map_err(|e| e.to_string())?;
@@ -42,7 +49,7 @@ fn real_main() -> Result<(), String> {
         let mut it = Interp::new();
         it.run(&src)?;
         let stem = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or("graph".into());
-        return finish(&mut it, None, None, &stem);
+        return finish(&mut it, None, None, &stem, true);
     }
 
     let opt = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
@@ -58,7 +65,7 @@ fn real_main() -> Result<(), String> {
             }
             it.run(&src)?;
             let stem = std::path::Path::new(file).with_extension("");
-            finish(&mut it, opt("--svg").map(Into::into), opt("--png").map(Into::into), &stem.to_string_lossy())
+            finish(&mut it, opt("--svg").map(Into::into), opt("--png").map(Into::into), &stem.to_string_lossy(), !args.iter().any(|a| a == "--no-window"))
         }
         Some("build") => {
             let file = args.get(1).ok_or("usage: gl build <file.gl> -o <output>")?;

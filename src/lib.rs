@@ -8,3 +8,7 @@ pub mod pack;
 pub mod parser;
 pub mod render;
 pub mod scene;
+#[cfg(unix)]
+pub mod x11;
+#[cfg(unix)]
+pub mod gui;

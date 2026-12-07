@@ -278,6 +278,51 @@ impl Canvas {
     }
 }
 
+
+const GLYPHS: [(char, [u8; 7]); 12] = [
+    ('0', [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110]),
+    ('1', [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]),
+    ('2', [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111]),
+    ('3', [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110]),
+    ('4', [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010]),
+    ('5', [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]),
+    ('6', [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110]),
+    ('7', [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000]),
+    ('8', [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]),
+    ('9', [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100]),
+    ('-', [0, 0, 0, 0b11111, 0, 0, 0]),
+    ('.', [0, 0, 0, 0, 0, 0b01100, 0b01100]),
+];
+
+pub const TEXT_W: usize = 6;
+pub const TEXT_H: usize = 7;
+
+impl Canvas {
+    /// Draw digits, '-' and '.' with a built-in 5x7 font. (x, y) is the top-left.
+    pub fn text(&mut self, x: i64, y: i64, s: &str, c: Color) {
+        for (k, ch) in s.chars().enumerate() {
+            let Some((_, rows)) = GLYPHS.iter().find(|(g, _)| *g == ch) else { continue };
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..5 {
+                    if bits >> (4 - rx) & 1 == 1 {
+                        let (px, py) = (x + (k * TEXT_W) as i64 + rx as i64, y + ry as i64);
+                        if px >= 0 && py >= 0 && (px as usize) < self.w && (py as usize) < self.h {
+                            self.blend(px as usize, py as usize, c, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pub fn to_bgra(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.w * self.h * 4);
+        for p in self.px.chunks_exact(3) {
+            out.extend_from_slice(&[p[2], p[1], p[0], 0]);
+        }
+        out
+    }
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
     for (n, t) in table.iter_mut().enumerate() {
@@ -333,8 +378,15 @@ pub fn encode_png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
 }
 
 pub fn render_png(it: &mut Interp) -> Vec<u8> {
-    let (w, h) = (it.scene.width as usize, it.scene.height as usize);
+    let (w, h) = (it.scene.width, it.scene.height);
     let view = default_view(&it.scene);
+    let cv = draw_canvas(it, view, w, h);
+    encode_png(cv.w, cv.h, &cv.px)
+}
+
+/// Rasterise the scene for `view` into a fresh canvas (used by PNG export and the window).
+pub fn draw_canvas(it: &mut Interp, view: View, w: u32, h: u32) -> Canvas {
+    let (w, h) = (w as usize, h as usize);
     let cmds = tessellate(it, view, w as u32, h as u32);
     let mut cv = Canvas::new(w, h);
     let (wf, hf) = (w as f64, h as f64);
@@ -377,5 +429,23 @@ pub fn render_png(it: &mut Interp) -> Vec<u8> {
             }
         }
     }
-    encode_png(w, h, &cv.px)
+    // tick labels
+    let lab = Color(68, 68, 68);
+    let ay = o.1.clamp(0.0, hf - 1.0);
+    let ax = o.0.clamp(0.0, wf - 1.0);
+    for x in ticks(view.xmin, view.xmax, sx) {
+        if x.abs() > sx * 0.01 {
+            let t = fmt_tick(x, sx);
+            let px_ = px((x, 0.0)).0 as i64 - (t.len() * TEXT_W) as i64 / 2;
+            cv.text(px_, (ay as i64 + 5).min(h as i64 - TEXT_H as i64 - 2), &t, lab);
+        }
+    }
+    for y in ticks(view.ymin, view.ymax, sy) {
+        if y.abs() > sy * 0.01 {
+            let t = fmt_tick(y, sy);
+            let tx = if ax > wf - 60.0 { ax as i64 - 5 - (t.len() * TEXT_W) as i64 } else { ax as i64 + 5 };
+            cv.text(tx, px((0.0, y)).1 as i64 - 3, &t, lab);
+        }
+    }
+    cv
 }

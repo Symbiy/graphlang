@@ -12,15 +12,18 @@ A Desmos-inspired programming language where graphing is built in. Write real pr
 | Plot compiler: pure-math functions compile to bytecode and evaluate in parallel on all cores | working (~33M evals/s on 2 cores vs ~3.4M/s interpreted) |
 | Plot kinds: `plot`, `parametric`, `implicit`, `points`, `line` | working |
 | SVG and PNG output (`gl run file.gl --svg a.svg --png a.png`) | working |
-| `gl build file.gl -o app` standalone executable (bundles the program into a copy of the runtime) | working; opens a window once the GUI backend lands, until then writes the graph to a file |
+| `gl build file.gl -o app` standalone executable: bundles the program into a copy of the runtime; running it opens a graph-only window | working |
 | WGSL transpiler for the fast path (`Program::to_wgsl`) | working, tested; not yet wired to a GPU |
-| Interactive window with pan/zoom, editor pane | **not built yet** (needs `winit` + `wgpu`/`egui`) |
-| GPU evaluation (`wgpu` compute/fragment shaders) | **not built yet** |
+| Interactive window, written from scratch (raw X11 protocol over the socket, zero crates): drag to pan, scroll/+/- to zoom, arrows, `r` reset, `q`/Esc quit, resize, tick labels | working on X11 / XWayland (tested on a real X server) |
+| Code editor pane inside the window | not built yet |
+| Native Wayland backend | not built yet (Ubuntu's Wayland session runs the X11 window through XWayland) |
+| GPU evaluation | **not built yet** (rendering is CPU, multithreaded) |
 
 ## Quick start
 
 ```sh
 cargo build --release
+./target/release/gl run examples/basic.gl             # opens the interactive window
 ./target/release/gl run examples/basic.gl --png out.png
 ./target/release/gl build examples/basic.gl -o mygraph   # standalone executable
 ./target/release/gl repl
@@ -54,7 +57,12 @@ write_file("fib.txt", join(table, "\n"));
 
 ## Roadmap
 
-1. Window frontend (`winit` + `wgpu`): pan/zoom re-tessellates with `render::tessellate`; a code pane beside the graph.
-2. GPU path: feed `Program::to_wgsl` into a compute/fragment shader; fall back to the CPU path when no GPU is present.
-3. Packed executables show only the graph window (the packer and app-mode entry point already exist).
-4. Sliders, tables, regression, text labels in PNG output.
+1. GPU path: Vulkan/OpenGL context without external crates is a large job; feed `Program::to_wgsl` into a shader and fall back to the CPU path when no GPU is present.
+2. Native Wayland backend, code pane inside the window.
+3. Sliders, tables, regression, letters in the built-in font (only digits are drawn on axes today).
+
+## Testing the window
+
+```sh
+xvfb-run -a cargo test --release        # includes a live X server round trip
+```
