@@ -25,6 +25,38 @@ fn sample1(it: &mut Interp, c: &Callable, n: usize, arg: impl Fn(usize) -> f64 +
     }
 }
 
+/// Evaluate an interpreted function that may return a number or a list of numbers per sample.
+/// Returns one column of samples per list element (a list result draws several curves).
+fn sample_multi(it: &mut Interp, f: &crate::interp::Value, n: usize, arg: impl Fn(usize) -> f64) -> Vec<Vec<f64>> {
+    use crate::interp::Value;
+    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut width = 1;
+    for i in 0..n {
+        let row = match it.call_value(f, vec![Value::Num(arg(i))]) {
+            Ok(Value::Num(v)) => vec![v],
+            Ok(Value::Bool(b)) => vec![b as u8 as f64],
+            Ok(Value::List(l)) => l
+                .borrow()
+                .iter()
+                .map(|v| match v {
+                    Value::Num(n) => *n,
+                    _ => f64::NAN,
+                })
+                .collect(),
+            Ok(_) => vec![f64::NAN],
+            Err(e) => {
+                if it.callback_err.is_none() {
+                    it.callback_err = Some(e);
+                }
+                vec![f64::NAN]
+            }
+        };
+        width = width.max(row.len());
+        rows.push(row);
+    }
+    (0..width).map(|j| rows.iter().map(|r| r.get(j).copied().unwrap_or(f64::NAN)).collect()).collect()
+}
+
 fn split_runs(pts: impl Iterator<Item = (f64, f64)>, max_jump: f64) -> Vec<Vec<(f64, f64)>> {
     let mut runs = Vec::new();
     let mut cur: Vec<(f64, f64)> = Vec::new();
@@ -63,10 +95,16 @@ pub fn tessellate(it: &mut Interp, view: View, w: u32, h: u32) -> Vec<Cmd> {
                 let n = (w as usize * 2).max(64);
                 let dx = xs / (n - 1) as f64;
                 let x0 = view.xmin;
-                let vals = sample1(it, f, n, |i| x0 + dx * i as f64);
-                let pts = vals.iter().enumerate().map(|(i, y)| (x0 + dx * i as f64, *y));
-                for run in split_runs(pts, 8.0 * ys.max(xs)) {
-                    cmds.push(Cmd::Poly(run, pick(color)));
+                let series = match f {
+                    Callable::Fast(_) => vec![sample1(it, f, n, |i| x0 + dx * i as f64)],
+                    Callable::Slow(v) => sample_multi(it, v, n, |i| x0 + dx * i as f64),
+                };
+                for (j, vals) in series.iter().enumerate() {
+                    let col = color.unwrap_or(PALETTE[(k + j) % PALETTE.len()]);
+                    let pts = vals.iter().enumerate().map(|(i, y)| (x0 + dx * i as f64, *y));
+                    for run in split_runs(pts, 8.0 * ys.max(xs)) {
+                        cmds.push(Cmd::Poly(run, col));
+                    }
                 }
             }
             Item::Param { fx, fy, t0, t1, color } => {
@@ -326,6 +364,19 @@ impl Canvas {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Canvas {
+    /// Small text badge using the full ASCII font, on a solid background.
+    pub fn label(&mut self, x: i64, y: i64, s: &str, fg: Color, bg: Color) {
+        use crate::font::{FONT_H, FONT_W};
+        let w = (s.chars().count() * FONT_W) as i64 + 8;
+        self.fill_rect(x, y, w, FONT_H as i64 + 6, bg);
+        let clip = (0, 0, self.w as i64, self.h as i64);
+        for (k, ch) in s.chars().enumerate() {
+            self.glyph(x + 4 + (k * FONT_W) as i64, y + 3, ch, fg, clip);
         }
     }
 }

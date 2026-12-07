@@ -1,0 +1,5 @@
+` Lists plot one curve per element, like Desmos. Equations plot implicitly. `
+let a = [1, 2, 3, 4];
+plot a*x;
+x^2 = y^x;
+view(-6, 6, -6, 6);

@@ -1,0 +1,21 @@
+` A bouncing ball: ticker(step, hz) calls step(dt) hz times a second.
+  Space (or F6) pauses. Everything drawn inside step() lasts one frame. `
+let x = 0;
+let y = 8;
+let vx = 3;
+let vy = 0;
+
+fn step(dt) {
+  vy -= 9.8 * dt;
+  x += vx * dt;
+  y += vy * dt;
+  if y < 0 { y = 0; vy = -vy * 0.9; }
+  if x > 18 { x = 18; vx = -vx; }
+  if x < 0  { x = 0;  vx = -vx; }
+  points([[x, y]], "red");
+}
+
+title("Bouncing ball");
+view(-1, 19, -1, 10);
+lock_view(true);
+ticker(step, 60);

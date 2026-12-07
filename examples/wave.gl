@@ -1,0 +1,10 @@
+` Travelling waves: plot lambdas capture the current value of t each frame. `
+let t = 0;
+fn step(dt) {
+  t += dt;
+  plot sin(x - 3*t), "royalblue";
+  plot 0.5*sin(2*x + 2*t), "orange";
+  plot sin(x - 3*t) + 0.5*sin(2*x + 2*t), "black";
+}
+view(-10, 10, -3, 3);
+ticker(step, 30);

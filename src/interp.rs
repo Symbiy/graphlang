@@ -245,6 +245,13 @@ pub struct Interp {
     pub base_dir: PathBuf,
     /// In-memory files (used by packed executables) consulted before the disk.
     pub virtual_files: HashMap<String, String>,
+    /// Simulation loop registered with `ticker(step, hz)`: (step function, ticks per second).
+    pub ticker: Option<(Value, f64)>,
+    /// Number of scene items produced by the main program; items beyond this belong to the
+    /// current simulation frame and are discarded before each tick.
+    pub static_items: usize,
+    /// Simulation time in seconds (sum of the dt values passed to the step function).
+    pub sim_time: f64,
     modules: HashMap<String, Value>,
     importing: Vec<String>,
     depth: usize,
@@ -301,6 +308,9 @@ impl Interp {
             base_dir: PathBuf::new(),
             virtual_files: HashMap::new(),
             modules: HashMap::new(),
+            ticker: None,
+            static_items: usize::MAX,
+            sim_time: 0.0,
             importing: Vec::new(),
             depth: 0,
         }
@@ -358,7 +368,27 @@ impl Interp {
     pub fn run(&mut self, src: &str) -> Res<()> {
         let prog = parser::parse(src)?;
         let g = self.globals.clone();
-        self.exec_block(&prog, &g)?;
+        let r = self.exec_block(&prog, &g);
+        self.static_items = self.scene.items.len();
+        r?;
+        Ok(())
+    }
+
+    /// Advance the simulation by `dt` seconds: drop the previous frame's dynamic items and call
+    /// the step function. A failing step stops the ticker and reports the error.
+    pub fn tick(&mut self, dt: f64) -> Res<()> {
+        let Some((f, _)) = self.ticker.clone() else { return Ok(()) };
+        self.scene.items.truncate(self.static_items);
+        let args = match &f {
+            Value::Func(c) if c.def.params.is_empty() => vec![],
+            _ => vec![Value::Num(dt)],
+        };
+        self.sim_time += dt;
+        let r = self.call_value(&f, args);
+        if let Err(e) = r {
+            self.ticker = None;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -823,5 +853,93 @@ mod tests {
         assert!(run_in(&dir, "import \"nope\" as n;").contains("cannot read"));
         assert!(run_in(&dir, "import 5;").contains("quoted file name"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scene_of(src: &str) -> Interp {
+        let mut it = Interp::new();
+        it.run(src).unwrap();
+        it
+    }
+
+    #[test]
+    fn equations_in_plot_and_implicit() {
+        use crate::scene::{Callable, Item};
+        // statement forms and lambda form all become implicit curves; `plot y = ...` stays a function plot
+        let it = scene_of("x^2 = y^x; implicit x^2 = y^x; plot x^2 + y^2 = 25; implicit(|x, y| x^2 = y^x); implicit x - y; plot y = x^2;");
+        let kinds: Vec<&str> = it.scene.items.iter().map(|i| match i {
+            Item::Implicit { f: Callable::Fast(_), .. } => "implicit-fast",
+            Item::Func { f: Callable::Fast(_), .. } => "func-fast",
+            _ => "other",
+        }).collect();
+        assert_eq!(kinds, vec!["implicit-fast", "implicit-fast", "implicit-fast", "implicit-fast", "implicit-fast", "func-fast"]);
+    }
+
+    #[test]
+    fn implicit_equation_actually_draws() {
+        let mut it = scene_of("implicit x^2 = y^x; view(-5, 5, -5, 5);");
+        let v = it.scene.view.unwrap();
+        let cmds = crate::render::tessellate(&mut it, v, 800, 600);
+        let segs: usize = cmds.iter().map(|c| if let crate::render::Cmd::Segs(s, _) = c { s.len() } else { 0 }).sum();
+        assert!(segs > 100, "expected a drawn curve, got {segs} segments");
+    }
+
+    #[test]
+    fn list_valued_plots_draw_one_curve_per_element() {
+        use crate::scene::{Callable, Item};
+        // a*x with a = [1,2,3,4]: four fast curves, each with its own constant
+        let it = scene_of("let a = [1, 2, 3, 4]; plot a*x;");
+        assert_eq!(it.scene.items.len(), 4);
+        assert!(it.scene.items.iter().all(|i| matches!(i, Item::Func { f: Callable::Fast(_), .. })));
+        let mut it = it;
+        let v = crate::scene::View { xmin: -1.0, xmax: 1.0, ymin: -5.0, ymax: 5.0 };
+        let cmds = crate::render::tessellate(&mut it, v, 100, 100);
+        let ends: Vec<f64> = cmds.iter().filter_map(|c| if let crate::render::Cmd::Poly(p, _) = c { Some(p.last().unwrap().1) } else { None }).collect();
+        assert_eq!(ends.len(), 4);
+        for (i, e) in ends.iter().enumerate() {
+            assert!((e - (i as f64 + 1.0)).abs() < 1e-9, "curve {i} ends at {e}");
+        }
+        // expressions around the list work too, mismatched lengths are reported
+        assert_eq!(scene_of("let a = [1, 2]; let b = [3, 4]; plot a*sin(x) + b;").scene.items.len(), 2);
+        let mut bad = Interp::new();
+        assert!(bad.run("let a = [1, 2]; let b = [1, 2, 3]; plot a*x + b;").unwrap_err().contains("different lengths"));
+        // a list literal in the body falls back to the interpreter and still draws two curves
+        let mut it = scene_of("plot [x, 2*x];");
+        assert_eq!(it.scene.items.len(), 1);
+        let cmds = crate::render::tessellate(&mut it, v, 100, 100);
+        assert_eq!(cmds.iter().filter(|c| matches!(c, crate::render::Cmd::Poly(..))).count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod ticker_tests {
+    use super::*;
+
+    #[test]
+    fn ticker_advances_state_and_resets_dynamic_items() {
+        let mut it = Interp::new();
+        it.run("let n = 0; plot x; fn step(dt) { n += 1; points([[n, n]], \"red\"); } ticker(step, 30);").unwrap();
+        assert_eq!(it.static_items, 1);
+        for _ in 0..5 {
+            it.tick(0.5).unwrap();
+        }
+        assert_eq!(it.scene.items.len(), 2, "only the latest frame's items are kept");
+        assert_eq!(it.globals.get("n").map(|v| matches!(v, Value::Num(n) if n == 5.0)), Some(true));
+        assert!((it.sim_time - 2.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ticker_accepts_zero_arg_step_and_stops_on_error() {
+        let mut it = Interp::new();
+        it.run("let n = 0; ticker(fn() { n += 1; }, 10);").unwrap();
+        it.tick(0.1).unwrap();
+        assert!(it.ticker.is_some());
+        it.run("ticker(fn(dt) { return missing_var; }, 10);").unwrap();
+        assert!(it.tick(0.1).is_err());
+        assert!(it.ticker.is_none(), "a failing step stops the simulation");
+        assert!(Interp::new().run("ticker(5);").is_err());
+        let mut it = Interp::new();
+        it.run("ticker(fn(dt) { stop_ticker(); }, 10);").unwrap();
+        it.tick(0.1).unwrap();
+        assert!(it.ticker.is_none());
     }
 }

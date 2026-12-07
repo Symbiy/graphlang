@@ -1,4 +1,4 @@
-use crate::ast::Stmt;
+use crate::ast::{Expr, Stmt};
 use crate::fast::{self, Lookup, Op, Program, F1S, F2S};
 use crate::interp::{bcast, key_of, norm_index, to_f, values_eq, Interp, Res, Value};
 use crate::scene::{Callable, Color, Item, View};
@@ -12,7 +12,7 @@ const OTHERS: &[&str] = &[
     "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
     "remove_file", "input", "time", "random", "exit", "type", "assert", "min", "max", "log", "plot",
-    "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view",
+    "points", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "ticker", "stop_ticker", "sim_time",
     "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
 
@@ -98,6 +98,89 @@ fn color_arg(a: &[Value], i: usize, name: &str) -> Res<Option<Color>> {
     }
 }
 
+fn env_lookup(env: &crate::interp::EnvRef, n: &str) -> Lookup {
+    match env.get(n) {
+        Some(Value::Num(v)) => Lookup::Num(v),
+        Some(Value::Bool(b)) => Lookup::Num(b as u8 as f64),
+        Some(_) => Lookup::Other,
+        None => Lookup::Missing,
+    }
+}
+
+fn free_vars(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Var(n) => out.push(n.clone()),
+        Expr::Unary(_, x) => free_vars(x, out),
+        Expr::Binary(_, a, b) | Expr::Index(a, b) => {
+            free_vars(a, out);
+            free_vars(b, out);
+        }
+        Expr::Call(f, args) => {
+            if !matches!(&**f, Expr::Var(_)) {
+                free_vars(f, out);
+            }
+            for a in args {
+                free_vars(a, out);
+            }
+        }
+        Expr::List(v) => v.iter().for_each(|x| free_vars(x, out)),
+        _ => {}
+    }
+}
+
+fn flat_nums(items: &[Value]) -> Option<Vec<f64>> {
+    items.iter().map(|v| if let Value::Num(n) = v { Some(*n) } else { None }).collect()
+}
+
+/// Like `make_callable`, but a function of x that mentions a list of numbers (`|x| a*x` with
+/// `a = [1,2,3]`) expands into one fast curve per list element, like Desmos. Anything the fast
+/// compiler cannot handle falls back to a single interpreted callable that may return a list
+/// (which is then drawn as several curves).
+pub fn make_callables(v: &Value, nvars: usize, what: &str) -> Res<Vec<Callable>> {
+    if let (1, Value::Func(c)) = (nvars, v) {
+        if let (1, [Stmt::Return(Some(e))]) = (c.def.params.len(), &c.def.body[..]) {
+            let mut names = Vec::new();
+            free_vars(e, &mut names);
+            names.retain(|n| *n != c.def.params[0]);
+            names.sort();
+            names.dedup();
+            let lists: Vec<(String, Vec<f64>)> = names
+                .into_iter()
+                .filter_map(|n| match c.env.get(&n) {
+                    Some(Value::List(l)) => flat_nums(&l.borrow()).map(|nums| (n, nums)),
+                    _ => None,
+                })
+                .collect();
+            if !lists.is_empty() {
+                let len = lists[0].1.len();
+                if lists.iter().any(|(_, v)| v.len() != len) {
+                    return Err(format!("{what}: the lists used in the expression have different lengths"));
+                }
+                let params: Vec<&str> = c.def.params.iter().map(|s| s.as_str()).collect();
+                let mut out = Vec::new();
+                let mut ok = true;
+                for k in 0..len {
+                    let look = |n: &str| match lists.iter().find(|(m, _)| m == n) {
+                        Some((_, vals)) => Lookup::Num(vals[k]),
+                        None => env_lookup(&c.env, n),
+                    };
+                    match fast::compile(e, &params, &look) {
+                        Some(p) => out.push(Callable::Fast(p)),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(vec![make_callable(v, nvars, what)?])
+}
+
 pub fn make_callable(v: &Value, nvars: usize, what: &str) -> Res<Callable> {
     match v {
         Value::Func(c) => {
@@ -110,12 +193,7 @@ pub fn make_callable(v: &Value, nvars: usize, what: &str) -> Res<Callable> {
             if let [Stmt::Return(Some(e))] = &c.def.body[..] {
                 let params: Vec<&str> = c.def.params.iter().map(|s| s.as_str()).collect();
                 let env = c.env.clone();
-                let look = move |n: &str| match env.get(n) {
-                    Some(Value::Num(v)) => Lookup::Num(v),
-                    Some(Value::Bool(b)) => Lookup::Num(b as u8 as f64),
-                    Some(_) => Lookup::Other,
-                    None => Lookup::Missing,
-                };
+                let look = move |n: &str| env_lookup(&env, n);
                 if let Some(p) = fast::compile(e, &params, &look) {
                     return Ok(Callable::Fast(p));
                 }
@@ -493,6 +571,27 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
             let n = num(&a, 0, name)?;
             char::from_u32(n as u32).map(|c| Value::str(c.to_string())).ok_or(format!("chr: {n} is not a valid character code"))
         }
+        "ticker" => {
+            arity(&a, 1, 2, name)?;
+            if !matches!(a[0], Value::Func(_) | Value::Builtin(_)) {
+                return Err("ticker: first argument must be a function, e.g. ticker(step, 60)".into());
+            }
+            let hz = if a.len() == 2 { num(&a, 1, name)? } else { 60.0 };
+            if !(hz > 0.0) {
+                return Err("ticker: rate must be positive".into());
+            }
+            it.ticker = Some((a[0].clone(), hz.min(240.0)));
+            Ok(Nil)
+        }
+        "stop_ticker" => {
+            arity(&a, 0, 0, name)?;
+            it.ticker = None;
+            Ok(Nil)
+        }
+        "sim_time" => {
+            arity(&a, 0, 0, name)?;
+            Ok(Num(it.sim_time))
+        }
         "lock_view" => {
             arity(&a, 1, 1, name)?;
             it.scene.lock_view = a[0].truthy();
@@ -579,9 +678,11 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
         // ---- graphing ----
         "plot" => {
             arity(&a, 1, 2, name)?;
-            let f = make_callable(&a[0], 1, "plot")?;
+            let fs = make_callables(&a[0], 1, "plot")?;
             let color = color_arg(&a, 1, name)?;
-            it.scene.items.push(Item::Func { f, color });
+            for f in fs {
+                it.scene.items.push(Item::Func { f, color });
+            }
             Ok(Nil)
         }
         "points" => {

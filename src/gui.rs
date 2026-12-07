@@ -32,12 +32,14 @@ pub struct State {
     pub quit_keys: bool,
     /// Program called lock_view(true): panning, zooming and resetting are disabled.
     pub locked: bool,
+    /// Simulation paused (Space / F6).
+    pub paused: bool,
     drag: Option<(i16, i16, View)>,
 }
 
 impl State {
     pub fn new(view: View, w: u32, h: u32) -> Self {
-        State { view, home: view, w, h, pane_w: 0, quit_keys: true, locked: false, drag: None }
+        State { view, home: view, w, h, pane_w: 0, quit_keys: true, locked: false, paused: false, drag: None }
     }
 
     /// Width in pixels of the graph area.
@@ -115,6 +117,10 @@ impl State {
                 let (cx, cy) = (self.gw() as f64 / 2.0, self.h as f64 / 2.0);
                 match sym {
                     0x71 | 0xff1b if self.quit_keys => Action::Quit,
+                    0x20 | 0xffc3 => {
+                        self.paused = !self.paused;
+                        Action::Redraw
+                    }
                     _ if self.locked => Action::None,
                     0x72 => {
                         self.view = self.home;
@@ -152,6 +158,44 @@ impl State {
     }
 }
 
+/// Block for the next event, or until `wake` elapses (then a harmless `Expose` is returned so the
+/// caller can run its timers). `None` for `wake` means wait indefinitely.
+fn wait_event(win: &mut Window, wake: Option<Duration>) -> Result<Option<Event>, String> {
+    match wake {
+        None => win.next_event(true),
+        Some(d) => {
+            let end = Instant::now() + d;
+            loop {
+                if let Some(e) = win.next_event(false)? {
+                    return Ok(Some(e));
+                }
+                let now = Instant::now();
+                if now >= end {
+                    return Ok(Some(Event::Expose));
+                }
+                std::thread::sleep((end - now).min(Duration::from_millis(2)));
+            }
+        }
+    }
+}
+
+/// Time until the next simulation tick is due (None when there is no running ticker).
+fn tick_wake(hz: Option<f64>, paused: bool, last: Instant) -> Option<Duration> {
+    let hz = hz?;
+    if paused {
+        return None;
+    }
+    Some(Duration::from_secs_f64(1.0 / hz).saturating_sub(last.elapsed()))
+}
+
+fn graph_frame(it: &mut Interp, st: &State) -> Vec<u8> {
+    let mut cv = draw_canvas(it, st.view, st.w, st.h);
+    if st.paused && it.ticker.is_some() {
+        cv.label(8, 8, "paused - Space to resume", Color(255, 255, 255), Color(60, 60, 60));
+    }
+    cv.to_bgra()
+}
+
 /// Open a window showing the interpreter's scene and run until it is closed.
 pub fn run(it: &mut Interp) -> Result<(), String> {
     let (w0, h0) = (it.scene.width as u16, it.scene.height as u16);
@@ -159,10 +203,12 @@ pub fn run(it: &mut Interp) -> Result<(), String> {
     let mut win = Window::open(&title, w0, h0)?;
     let mut st = State::new(default_view(&it.scene), w0 as u32, h0 as u32);
     st.locked = it.scene.lock_view;
-    let mut frame = draw_canvas(it, st.view, st.w, st.h).to_bgra();
+    let mut frame = graph_frame(it, &st);
     win.put_image(st.w, st.h, &frame)?;
+    let mut last_tick = Instant::now();
     loop {
-        let first = win.next_event(true)?.ok_or("window closed")?;
+        let hz = it.ticker.as_ref().map(|t| t.1);
+        let first = wait_event(&mut win, tick_wake(hz, st.paused, last_tick))?.ok_or("window closed")?;
         let mut evs = vec![first];
         while let Some(e) = win.next_event(false)? {
             evs.push(e);
@@ -181,8 +227,20 @@ pub fn run(it: &mut Interp) -> Result<(), String> {
                 Action::None => {}
             }
         }
+        if let Some(hz) = it.ticker.as_ref().map(|t| t.1) {
+            let el = last_tick.elapsed().as_secs_f64();
+            if st.paused {
+                last_tick = Instant::now();
+            } else if el >= 1.0 / hz {
+                last_tick = Instant::now();
+                if let Err(e) = it.tick(el.min(0.1)) {
+                    eprintln!("ticker stopped: {e}");
+                }
+                redraw = true;
+            }
+        }
         if redraw {
-            frame = draw_canvas(it, st.view, st.w, st.h).to_bgra();
+            frame = graph_frame(it, &st);
         }
         if redraw || repaint {
             win.put_image(st.w, st.h, &frame)?;
@@ -244,6 +302,7 @@ pub struct Session {
     base_dir: PathBuf,
     editor_drag: bool,
     last_click: Option<(Instant, i16, i16)>,
+    last_tick: Instant,
 }
 
 impl Session {
@@ -266,6 +325,7 @@ impl Session {
             repaint: true,
             editor_drag: false,
             last_click: None,
+            last_tick: Instant::now(),
             clipboard_out: None,
             want_paste: false,
             base_dir: PathBuf::new(),
@@ -310,6 +370,7 @@ impl Session {
                         _ => {}
                     }
                 }
+                self.last_tick = Instant::now();
                 self.cur = it; // keep the last good program on screen while typing breaks things
             }
             Err(e) => self.error = Some(e),
@@ -390,6 +451,12 @@ impl Session {
                         self.repaint = true;
                         return false;
                     }
+                    0xffc3 => {
+                        self.st.paused = !self.st.paused;
+                        self.last_tick = Instant::now();
+                        self.need_graph = true;
+                        return false;
+                    }
                     0xffc2 => {
                         self.run_pending = Some(false);
                         return false;
@@ -466,6 +533,44 @@ impl Session {
         false
     }
 
+    /// Run one simulation step of `dt` seconds (no-op without a ticker).
+    pub fn tick_now(&mut self, dt: f64) {
+        if self.cur.ticker.is_none() {
+            return;
+        }
+        self.cur.deadline = Some(Instant::now() + Duration::from_millis(250));
+        let r = self.cur.tick(dt);
+        self.cur.deadline = None;
+        if let Err(e) = r {
+            self.error = Some(format!("ticker stopped: {e}"));
+        }
+        self.need_graph = true;
+    }
+
+    /// Advance the simulation if a tick is due. Returns true when it ran.
+    pub fn maybe_tick(&mut self, now: Instant) -> bool {
+        let hz = match &self.cur.ticker {
+            Some((_, hz)) => *hz,
+            None => return false,
+        };
+        if self.st.paused {
+            self.last_tick = now;
+            return false;
+        }
+        let el = now.duration_since(self.last_tick).as_secs_f64();
+        if el < 1.0 / hz {
+            return false;
+        }
+        self.last_tick = now;
+        self.tick_now(el.min(0.1));
+        true
+    }
+
+    /// How long the event loop may sleep before the next tick is due.
+    pub fn next_wake(&self) -> Option<Duration> {
+        tick_wake(self.cur.ticker.as_ref().map(|t| t.1), self.st.paused, self.last_tick)
+    }
+
     /// Do pending work (re-run, re-tessellate). Returns true when a new frame must be painted.
     pub fn update(&mut self) -> bool {
         if let Some(live) = self.run_pending.take() {
@@ -491,6 +596,9 @@ impl Session {
         let mut cv = Canvas::new(self.st.w as usize, self.st.h as usize);
         if let Some(g) = &self.graph {
             cv.blit(g, self.st.pane_w as usize);
+        }
+        if self.st.paused && self.cur.ticker.is_some() {
+            cv.label(self.st.pane_w as i64 + 8, 8, "paused - Space/F6 to resume", Color(255, 255, 255), Color(60, 60, 60));
         }
         let (status, color) = if let Some(n) = &self.note {
             (n.clone(), NOTE)
@@ -524,7 +632,7 @@ pub fn run_editor(path: Option<PathBuf>, text: String) -> Result<(), String> {
             let f = s.frame();
             win.put_image(s.st.w, s.st.h, &f)?;
         }
-        let first = win.next_event(true)?.ok_or("window closed")?;
+        let first = wait_event(&mut win, s.next_wake())?.ok_or("window closed")?;
         let mut evs = vec![first];
         while let Some(e) = win.next_event(false)? {
             evs.push(e);
@@ -542,6 +650,7 @@ pub fn run_editor(path: Option<PathBuf>, text: String) -> Result<(), String> {
                 }
             }
         }
+        s.maybe_tick(Instant::now());
     }
 }
 

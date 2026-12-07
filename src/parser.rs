@@ -203,29 +203,12 @@ impl Parser {
             return Ok(Stmt::Continue);
         }
         if self.eat_kw("plot") {
-            // `plot e1, e2;` plots each expression as a function of x.
-            let mut calls = Vec::new();
-            loop {
-                let e = self.expr()?;
-                let f = match e {
-                    Expr::Lambda(_) => e,
-                    other => Expr::Lambda(Rc::new(LambdaDef {
-                        name: "<plot>".into(),
-                        params: vec!["x".into()],
-                        body: vec![Stmt::Return(Some(other))],
-                    })),
-                };
-                calls.push(Stmt::Expr(Expr::Call(Box::new(Expr::Var("plot".into())), vec![f])));
-                if !self.eat_p(",") {
-                    break;
-                }
-            }
-            self.end_stmt()?;
-            // Multiple plots: wrap by returning the first and pushing the rest into an if-true block.
-            if calls.len() == 1 {
-                return Ok(calls.pop().unwrap());
-            }
-            return Ok(Stmt::If(vec![(Expr::Bool(true), calls)], None));
+            return self.plot_stmt(false);
+        }
+        // `implicit x^2 = y^x;` (statement form; `implicit(...)` with parentheses stays a normal call)
+        if self.is_kw("implicit") && !matches!(self.peek_at(1), Tok::P("(")) {
+            self.bump();
+            return self.plot_stmt(true);
         }
         let e = self.expr()?;
         for (tok, op) in [("+=", BinOp::Add), ("-=", BinOp::Sub), ("*=", BinOp::Mul), ("/=", BinOp::Div)] {
@@ -239,10 +222,59 @@ impl Parser {
         if self.eat_p("=") {
             let rhs = self.expr()?;
             self.end_stmt()?;
+            if !matches!(e, Expr::Var(_) | Expr::Index(..)) {
+                // a bare equation such as `x^2 = y^x;` is an implicit curve
+                let diff = Expr::Binary(BinOp::Sub, Box::new(e), Box::new(rhs));
+                let f = Self::lambda(vec!["x", "y"], "<implicit>", diff);
+                return Ok(Stmt::Expr(Expr::Call(Box::new(Expr::Var("implicit".into())), vec![f])));
+            }
             return Ok(Stmt::Assign(e, rhs));
         }
         self.end_stmt()?;
         Ok(Stmt::Expr(e))
+    }
+
+    fn lambda(params: Vec<&str>, name: &str, body: Expr) -> Expr {
+        Expr::Lambda(Rc::new(LambdaDef {
+            name: name.into(),
+            params: params.into_iter().map(String::from).collect(),
+            body: vec![Stmt::Return(Some(body))],
+        }))
+    }
+
+    /// `plot e1, y = e2, lhs = rhs;` and `implicit lhs = rhs;`
+    /// * `plot expr`            graphs y = expr(x)
+    /// * `plot y = expr`        same
+    /// * `plot lhs = rhs`       any other equation becomes an implicit curve lhs - rhs = 0
+    /// * `implicit lhs [= rhs]` implicit curve (rhs defaults to 0)
+    fn plot_stmt(&mut self, force_implicit: bool) -> Res<Stmt> {
+        let mut calls = Vec::new();
+        loop {
+            let e = self.expr()?;
+            let rhs = if self.eat_p("=") { Some(self.expr()?) } else { None };
+            let call = |name: &str, f: Expr| Stmt::Expr(Expr::Call(Box::new(Expr::Var(name.into())), vec![f]));
+            let stmt = match (rhs, force_implicit) {
+                (Some(r), false) if matches!(&e, Expr::Var(n) if n == "y") => call("plot", Self::lambda(vec!["x"], "<plot>", r)),
+                (Some(r), _) => {
+                    let diff = Expr::Binary(BinOp::Sub, Box::new(e), Box::new(r));
+                    call("implicit", Self::lambda(vec!["x", "y"], "<implicit>", diff))
+                }
+                (None, true) => call("implicit", Self::lambda(vec!["x", "y"], "<implicit>", e)),
+                (None, false) => match e {
+                    Expr::Lambda(_) => call("plot", e),
+                    other => call("plot", Self::lambda(vec!["x"], "<plot>", other)),
+                },
+            };
+            calls.push(stmt);
+            if !self.eat_p(",") {
+                break;
+            }
+        }
+        self.end_stmt()?;
+        if calls.len() == 1 {
+            return Ok(calls.pop().unwrap());
+        }
+        Ok(Stmt::If(vec![(Expr::Bool(true), calls)], None))
     }
 
     pub fn expr(&mut self) -> Res<Expr> {
@@ -428,7 +460,12 @@ impl Parser {
                     self.bump();
                     self.params("|")?
                 };
-                let body = self.expr()?;
+                let mut body = self.expr()?;
+                if self.eat_p("=") {
+                    // |x, y| lhs = rhs  means  lhs - rhs  (equation form, handy for implicit curves)
+                    let rhs = self.expr()?;
+                    body = Expr::Binary(BinOp::Sub, Box::new(body), Box::new(rhs));
+                }
                 Ok(Expr::Lambda(Rc::new(LambdaDef {
                     name: "<lambda>".into(),
                     params,

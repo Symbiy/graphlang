@@ -12,7 +12,7 @@ USAGE:
   gl --help";
 
 fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_stem: &str, allow_window: bool) -> Result<(), String> {
-    if it.scene.items.is_empty() {
+    if it.scene.items.is_empty() && it.ticker.is_none() {
         return Ok(());
     }
     let (mut svg, png) = (svg, png);
@@ -67,6 +67,17 @@ fn real_main() -> Result<(), String> {
             }
             it.base_dir = std::path::Path::new(file).parent().map(PathBuf::from).unwrap_or_default();
             it.run(&src)?;
+            if let Some(n) = opt("--steps") {
+                // fast-forward a simulation before showing/exporting it
+                let n: usize = n.parse().map_err(|_| "--steps expects a whole number")?;
+                let dt = match opt("--dt") {
+                    Some(d) => d.parse::<f64>().map_err(|_| "--dt expects seconds, e.g. 0.016")?,
+                    None => 1.0 / it.ticker.as_ref().map(|t| t.1).unwrap_or(60.0),
+                };
+                for _ in 0..n {
+                    it.tick(dt)?;
+                }
+            }
             let stem = std::path::Path::new(file).with_extension("");
             finish(&mut it, opt("--svg").map(Into::into), opt("--png").map(Into::into), &stem.to_string_lossy(), !args.iter().any(|a| a == "--no-window"))
         }

@@ -12,6 +12,9 @@ A Desmos-inspired programming language where graphing is built in. Write real pr
 | Modules: `import "file" as name;`, cached, circular imports detected, bundled into exported executables | working, tested |
 | Strings: escapes, `+`, indexing, `format`, `find`, `count`, `repeat`, `pad_left/right`, `ord`/`chr`, `split`, `join`, `slice`, ... | working, tested |
 | Comments: `` `backtick comments` `` (may span lines), `// line`, `# line` | working, tested |
+| Equations: `x^2 = y^x;`, `plot x^2 + y^2 = 25;`, `implicit x = sin(y);`, `plot y = x^2;` | working, tested |
+| List plots: `let a = [1,2,3,4]; plot a*x;` draws four curves (compiled, one per element); `plot [x, 2x];` also works | working, tested |
+| Simulations: `ticker(step, 60)` calls `step(dt)` every frame; Space/F6 pauses; `gl run f.gl --steps N` fast-forwards for PNG/SVG | working, tested |
 | `lock_view(true)`: window cannot pan/zoom, the view stays as the program set it | working, tested |
 | Plot compiler: pure-math functions compile to bytecode and evaluate in parallel on all cores | working (~33M evals/s on 2 cores vs ~3.4M/s interpreted) |
 | Plot kinds: `plot`, `parametric`, `implicit`, `points`, `line` | working |
@@ -44,6 +47,8 @@ plot a*sin(x), "red";                       // `plot expr` graphs y = expr(x); o
 plot(|x| x^2 / 10);                          // lambdas: |args| expr
 parametric(|t| cos(t), |t| sin(t), 0, 2*pi);
 implicit(|x, y| x^2 + y^2 - 4);              // curve where f(x, y) = 0
+x^2 = y^x;                                   // a bare equation is an implicit curve too
+let k = [1, 2, 3, 4];  plot k*x;             // a list gives one curve per element
 points([[1, 2], [3, 4]], "orange");
 line(0, 0, 5, 5);
 view(-10, 10, -6, 6);  title("demo");  size(1200, 800);  grid(true);
@@ -59,6 +64,9 @@ write_file("fib.txt", join(table, "\n"));
 - Maps: `{name: "x", "k": 1}`; read and write with `m["k"]` or `m.k` (and `m.a.b = 5`).
 - Modules: `import "lib/mathx" as m;` runs `lib/mathx.gl` once (paths are relative to the importing file, `.gl` is added if missing) and binds its top-level names as a map: `m.square(3)`. Without `as`, the file name is used (`import "util";` gives `util`). A module sees the constants (`pi`, `e`, ...) and its own names, not yours. Plots made inside a module appear on the graph. `gl build` bundles every imported module into the executable. Imports must be statements (top level, or inside blocks/function bodies).
 - `lock_view(true)` freezes the window's viewport (pan, zoom, reset and arrow keys do nothing); `view(xmin, xmax, ymin, ymax)` sets what it shows. In the editor the locked view always snaps to what the program says.
+- Equations: any statement `lhs = rhs;` whose left side is not a variable or index is an implicit curve (`lhs - rhs = 0`); so are `plot lhs = rhs;`, `implicit lhs = rhs;` and `|x, y| lhs = rhs`. `plot y = expr;` is an ordinary function plot. A plain `y = 3;` stays an assignment.
+- Simulations: `ticker(step, hz)` registers a function that is called `hz` times a second (default 60, max 240) with `dt`, the seconds since the last call (a step taking no parameters is fine too). Everything the step plots (`points`, `plot`, `line`, ...) lasts **one frame**; what the main program drew stays. State lives in ordinary variables, so `x += vx*dt;` works. `stop_ticker()` ends it, `sim_time()` is the simulated time, and an error in the step stops the ticker and is shown. Space (graph focus) or F6 pauses. In the editor the preview step is limited to 250 ms; editing re-runs the program from the start. `gl run sim.gl --png out.png --steps 120 [--dt 0.016]` fast-forwards for a picture. See `examples/bounce.gl` and `examples/wave.gl`.
+- Lists in plots: when a plotted expression uses a list of numbers (`a*x`, `a*sin(x) + b`), it expands into one compiled curve per element; several lists must have equal length. Palette colours cycle across the curves.
 - `2x^2` means `2*(x^2)` (implicit multiplication after a number literal).
 - Arithmetic broadcasts over lists, including nested ones: `sqrt([[1,4],[9]])`.
 - `log(x)` is natural log, `log(x, base)` takes a base.
@@ -75,6 +83,7 @@ write_file("fib.txt", join(table, "\n"));
 | click and drag; double-click a word; Shift+arrows/Home/End/PgUp/PgDn; Ctrl+A | select text (typing, Enter, Backspace or Delete replaces/removes it; plain Left/Right collapse it) |
 | click in the graph, then drag / scroll / `+` `-` / arrows / `r` | pan, zoom, reset the view |
 | Ctrl+Enter or F5 | run the program for real |
+| F6 | pause / resume a running simulation (Space does it when the graph has focus) |
 | Ctrl+S | save |
 | Ctrl+Q or closing the window | quit (no unsaved-changes prompt yet) |
 
