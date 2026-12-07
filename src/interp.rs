@@ -1,0 +1,648 @@
+use crate::ast::*;
+use crate::builtins;
+use crate::fast;
+use crate::parser;
+use crate::scene::Scene;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+pub type Res<T> = Result<T, String>;
+pub type EnvRef = Rc<Env>;
+
+#[derive(Clone)]
+pub enum Value {
+    Nil,
+    Num(f64),
+    Bool(bool),
+    Str(Rc<str>),
+    List(Rc<RefCell<Vec<Value>>>),
+    Map(Rc<RefCell<BTreeMap<String, Value>>>),
+    Func(Rc<Closure>),
+    Builtin(&'static str),
+}
+
+pub struct Closure {
+    pub def: Rc<LambdaDef>,
+    pub env: EnvRef,
+}
+
+pub struct Env {
+    vars: RefCell<HashMap<String, Value>>,
+    parent: Option<EnvRef>,
+}
+
+impl Env {
+    pub fn new(parent: Option<EnvRef>) -> EnvRef {
+        Rc::new(Env { vars: RefCell::new(HashMap::new()), parent })
+    }
+    pub fn get(&self, n: &str) -> Option<Value> {
+        if let Some(v) = self.vars.borrow().get(n) {
+            return Some(v.clone());
+        }
+        self.parent.as_ref().and_then(|p| p.get(n))
+    }
+    pub fn define(&self, n: &str, v: Value) {
+        self.vars.borrow_mut().insert(n.to_string(), v);
+    }
+    pub fn assign(&self, n: &str, v: Value) -> bool {
+        if let Some(slot) = self.vars.borrow_mut().get_mut(n) {
+            *slot = v;
+            return true;
+        }
+        match &self.parent {
+            Some(p) => p.assign(n, v),
+            None => false,
+        }
+    }
+}
+
+pub fn fmt_num(v: f64) -> String {
+    if v.is_nan() {
+        "nan".into()
+    } else if v.is_infinite() {
+        if v > 0.0 { "inf".into() } else { "-inf".into() }
+    } else if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+impl Value {
+    pub fn list(v: Vec<Value>) -> Value {
+        Value::List(Rc::new(RefCell::new(v)))
+    }
+    pub fn str(s: impl AsRef<str>) -> Value {
+        Value::Str(Rc::from(s.as_ref()))
+    }
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Nil => "nil",
+            Value::Num(_) => "number",
+            Value::Bool(_) => "bool",
+            Value::Str(_) => "string",
+            Value::List(_) => "list",
+            Value::Map(_) => "map",
+            Value::Func(_) | Value::Builtin(_) => "function",
+        }
+    }
+    pub fn truthy(&self) -> bool {
+        !matches!(self, Value::Nil | Value::Bool(false)) && !matches!(self, Value::Num(n) if *n == 0.0)
+    }
+    pub fn display(&self) -> String {
+        match self {
+            Value::Str(s) => s.to_string(),
+            other => other.repr(),
+        }
+    }
+    pub fn repr(&self) -> String {
+        match self {
+            Value::Nil => "nil".into(),
+            Value::Num(n) => fmt_num(*n),
+            Value::Bool(b) => b.to_string(),
+            Value::Str(s) => format!("{:?}", s),
+            Value::List(l) => {
+                let parts: Vec<String> = l.borrow().iter().map(|v| v.repr()).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Value::Map(m) => {
+                let parts: Vec<String> =
+                    m.borrow().iter().map(|(k, v)| format!("{:?}: {}", k, v.repr())).collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            Value::Func(c) => format!("<fn {}>", c.def.name),
+            Value::Builtin(n) => format!("<builtin {n}>"),
+        }
+    }
+}
+
+pub fn values_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Nil, Value::Nil) => true,
+        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::List(x), Value::List(y)) => {
+            Rc::ptr_eq(x, y) || {
+                let (x, y) = (x.borrow(), y.borrow());
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| values_eq(p, q))
+            }
+        }
+        (Value::Map(x), Value::Map(y)) => Rc::ptr_eq(x, y),
+        (Value::Func(x), Value::Func(y)) => Rc::ptr_eq(x, y),
+        (Value::Builtin(x), Value::Builtin(y)) => x == y,
+        _ => false,
+    }
+}
+
+pub fn to_f(v: &Value) -> Res<f64> {
+    match v {
+        Value::Num(n) => Ok(*n),
+        Value::Bool(b) => Ok(*b as u8 as f64),
+        other => Err(format!("expected a number, got {}", other.type_name())),
+    }
+}
+
+/// Element-wise operation with Desmos-style list broadcasting (works for nested lists).
+pub fn bcast(a: &Value, b: &Value, f: &dyn Fn(f64, f64) -> f64) -> Res<Value> {
+    match (a, b) {
+        (Value::List(x), Value::List(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            if x.len() != y.len() {
+                return Err(format!("list length mismatch ({} vs {})", x.len(), y.len()));
+            }
+            let r: Res<Vec<Value>> = x.iter().zip(y.iter()).map(|(p, q)| bcast(p, q, f)).collect();
+            Ok(Value::list(r?))
+        }
+        (Value::List(x), _) => {
+            let r: Res<Vec<Value>> = x.borrow().iter().map(|p| bcast(p, b, f)).collect();
+            Ok(Value::list(r?))
+        }
+        (_, Value::List(y)) => {
+            let r: Res<Vec<Value>> = y.borrow().iter().map(|q| bcast(a, q, f)).collect();
+            Ok(Value::list(r?))
+        }
+        _ => Ok(Value::Num(f(to_f(a)?, to_f(b)?))),
+    }
+}
+
+fn arith(op: BinOp, a: &Value, b: &Value) -> Res<Value> {
+    if op == BinOp::Add && (matches!(a, Value::Str(_)) || matches!(b, Value::Str(_))) {
+        return Ok(Value::str(format!("{}{}", a.display(), b.display())));
+    }
+    bcast(a, b, &|x, y| fast::apply_bin(op, x, y))
+}
+
+fn compare(op: BinOp, a: &Value, b: &Value) -> Res<Value> {
+    use std::cmp::Ordering::*;
+    let ord = match (a, b) {
+        (Value::Num(x), Value::Num(y)) => x.partial_cmp(y),
+        (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+        _ => return Err(format!("cannot compare {} with {}", a.type_name(), b.type_name())),
+    };
+    let r = match (op, ord) {
+        (_, None) => false,
+        (BinOp::Lt, Some(o)) => o == Less,
+        (BinOp::Le, Some(o)) => o != Greater,
+        (BinOp::Gt, Some(o)) => o == Greater,
+        (BinOp::Ge, Some(o)) => o != Less,
+        _ => false,
+    };
+    Ok(Value::Bool(r))
+}
+
+pub fn norm_index(idx: &Value, len: usize) -> Res<usize> {
+    let f = to_f(idx).map_err(|_| "index must be a number".to_string())?;
+    if f.fract() != 0.0 {
+        return Err(format!("index {f} is not an integer"));
+    }
+    let mut i = f as i64;
+    if i < 0 {
+        i += len as i64;
+    }
+    if i < 0 || i as usize >= len {
+        return Err(format!("index {} out of range (length {len})", fmt_num(f)));
+    }
+    Ok(i as usize)
+}
+
+pub fn key_of(v: &Value) -> Res<String> {
+    match v {
+        Value::Str(s) => Ok(s.to_string()),
+        Value::Num(n) => Ok(fmt_num(*n)),
+        other => Err(format!("map keys must be strings or numbers, got {}", other.type_name())),
+    }
+}
+
+pub enum Flow {
+    Normal,
+    Return(Value),
+    Break,
+    Continue,
+}
+
+const MAX_DEPTH: usize = 20_000;
+
+pub struct Interp {
+    pub globals: EnvRef,
+    pub scene: Scene,
+    pub capture: Option<String>,
+    pub rng: u64,
+    pub callback_err: Option<String>,
+    depth: usize,
+}
+
+impl Default for Interp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Interp {
+    pub fn new() -> Self {
+        let g = Env::new(None);
+        use std::f64::consts::*;
+        for (n, v) in [("pi", PI), ("π", PI), ("e", E), ("tau", TAU), ("inf", f64::INFINITY), ("nan", f64::NAN)] {
+            g.define(n, Value::Num(v));
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(88172645463325252);
+        Interp { globals: g, scene: Scene::default(), capture: None, rng: seed | 1, callback_err: None, depth: 0 }
+    }
+
+    pub fn out(&mut self, s: &str) {
+        match &mut self.capture {
+            Some(c) => {
+                c.push_str(s);
+                c.push('\n');
+            }
+            None => println!("{s}"),
+        }
+    }
+
+    pub fn run(&mut self, src: &str) -> Res<()> {
+        let prog = parser::parse(src)?;
+        let g = self.globals.clone();
+        self.exec_block(&prog, &g)?;
+        Ok(())
+    }
+
+    /// REPL helper: runs source and returns the value of a trailing expression statement.
+    pub fn run_repl(&mut self, src: &str) -> Res<Option<Value>> {
+        let mut prog = parser::parse(src)?;
+        let g = self.globals.clone();
+        let last = match prog.last() {
+            Some(Stmt::Expr(_)) => prog.pop(),
+            _ => None,
+        };
+        self.exec_block(&prog, &g)?;
+        if let Some(Stmt::Expr(e)) = last {
+            return Ok(Some(self.eval(&e, &g)?));
+        }
+        Ok(None)
+    }
+
+    pub fn call_f64(&mut self, f: &Value, args: &[f64]) -> f64 {
+        let a = args.iter().map(|v| Value::Num(*v)).collect();
+        match self.call_value(f, a) {
+            Ok(Value::Num(n)) => n,
+            Ok(Value::Bool(b)) => b as u8 as f64,
+            Ok(_) => f64::NAN,
+            Err(e) => {
+                if self.callback_err.is_none() {
+                    self.callback_err = Some(e);
+                }
+                f64::NAN
+            }
+        }
+    }
+
+    pub fn call_value(&mut self, f: &Value, args: Vec<Value>) -> Res<Value> {
+        match f {
+            Value::Func(c) => {
+                if args.len() != c.def.params.len() {
+                    return Err(format!(
+                        "{} expects {} argument(s), got {}",
+                        c.def.name,
+                        c.def.params.len(),
+                        args.len()
+                    ));
+                }
+                if self.depth >= MAX_DEPTH {
+                    return Err("stack overflow (recursion too deep)".into());
+                }
+                let env = Env::new(Some(c.env.clone()));
+                for (p, a) in c.def.params.iter().zip(args) {
+                    env.define(p, a);
+                }
+                let c = c.clone();
+                self.depth += 1;
+                let r = self.exec_block(&c.def.body, &env);
+                self.depth -= 1;
+                match r? {
+                    Flow::Return(v) => Ok(v),
+                    _ => Ok(Value::Nil),
+                }
+            }
+            Value::Builtin(n) => builtins::call(self, n, args),
+            other => Err(format!("cannot call a {}", other.type_name())),
+        }
+    }
+
+    pub fn exec_block(&mut self, stmts: &[Stmt], env: &EnvRef) -> Res<Flow> {
+        for s in stmts {
+            match self.exec_stmt(s, env)? {
+                Flow::Normal => {}
+                f => return Ok(f),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn loop_body(&mut self, body: &[Stmt], env: &EnvRef, var: &str, val: Value) -> Res<Option<Flow>> {
+        let e = Env::new(Some(env.clone()));
+        e.define(var, val);
+        match self.exec_block(body, &e)? {
+            Flow::Break => Ok(Some(Flow::Normal)),
+            Flow::Return(v) => Ok(Some(Flow::Return(v))),
+            _ => Ok(None),
+        }
+    }
+
+    fn exec_stmt(&mut self, s: &Stmt, env: &EnvRef) -> Res<Flow> {
+        match s {
+            Stmt::Let(n, e) => {
+                let v = self.eval(e, env)?;
+                env.define(n, v);
+            }
+            Stmt::Fn(def) => {
+                let c = Value::Func(Rc::new(Closure { def: def.clone(), env: env.clone() }));
+                env.define(&def.name, c);
+            }
+            Stmt::Assign(target, rhs) => {
+                let v = self.eval(rhs, env)?;
+                match target {
+                    Expr::Var(n) => {
+                        if !env.assign(n, v) {
+                            return Err(format!("assignment to undefined variable '{n}' (declare it with let)"));
+                        }
+                    }
+                    Expr::Index(b, i) => {
+                        let base = self.eval(b, env)?;
+                        let idx = self.eval(i, env)?;
+                        match base {
+                            Value::List(l) => {
+                                let k = norm_index(&idx, l.borrow().len())?;
+                                l.borrow_mut()[k] = v;
+                            }
+                            Value::Map(m) => {
+                                m.borrow_mut().insert(key_of(&idx)?, v);
+                            }
+                            other => return Err(format!("cannot index-assign into a {}", other.type_name())),
+                        }
+                    }
+                    _ => return Err("invalid assignment target".into()),
+                }
+            }
+            Stmt::Expr(e) => {
+                self.eval(e, env)?;
+            }
+            Stmt::If(arms, els) => {
+                for (c, b) in arms {
+                    if self.eval(c, env)?.truthy() {
+                        let e = Env::new(Some(env.clone()));
+                        return self.exec_block(b, &e);
+                    }
+                }
+                if let Some(b) = els {
+                    let e = Env::new(Some(env.clone()));
+                    return self.exec_block(b, &e);
+                }
+            }
+            Stmt::While(c, b) => {
+                while self.eval(c, env)?.truthy() {
+                    let e = Env::new(Some(env.clone()));
+                    match self.exec_block(b, &e)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                }
+            }
+            Stmt::For(var, iter, body) => {
+                // Lazy `range` so huge loops do not allocate.
+                if let Expr::Call(c, args) = iter {
+                    if matches!(&**c, Expr::Var(n) if n == "range") && env.get("range").is_none() {
+                        let mut nums = Vec::new();
+                        for a in args {
+                            nums.push(to_f(&self.eval(a, env)?)?);
+                        }
+                        let (start, end, step) = builtins::range_params(&nums)?;
+                        let n = ((end - start) / step).ceil().max(0.0) as u64;
+                        for k in 0..n {
+                            let v = Value::Num(start + k as f64 * step);
+                            if let Some(f) = self.loop_body(body, env, var, v)? {
+                                return Ok(f);
+                            }
+                        }
+                        return Ok(Flow::Normal);
+                    }
+                }
+                let it = self.eval(iter, env)?;
+                let items: Vec<Value> = match &it {
+                    Value::List(l) => l.borrow().clone(),
+                    Value::Str(s) => s.chars().map(|c| Value::str(c.to_string())).collect(),
+                    Value::Map(m) => m.borrow().keys().map(Value::str).collect(),
+                    other => return Err(format!("cannot iterate over a {}", other.type_name())),
+                };
+                for v in items {
+                    if let Some(f) = self.loop_body(body, env, var, v)? {
+                        return Ok(f);
+                    }
+                }
+            }
+            Stmt::Return(e) => {
+                let v = match e {
+                    Some(e) => self.eval(e, env)?,
+                    None => Value::Nil,
+                };
+                return Ok(Flow::Return(v));
+            }
+            Stmt::Break => return Ok(Flow::Break),
+            Stmt::Continue => return Ok(Flow::Continue),
+        }
+        Ok(Flow::Normal)
+    }
+
+    pub fn eval(&mut self, e: &Expr, env: &EnvRef) -> Res<Value> {
+        match e {
+            Expr::Num(n) => Ok(Value::Num(*n)),
+            Expr::Str(s) => Ok(Value::str(s)),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::Nil => Ok(Value::Nil),
+            Expr::Var(n) => {
+                if let Some(v) = env.get(n) {
+                    return Ok(v);
+                }
+                if let Some(b) = builtins::find(n) {
+                    return Ok(Value::Builtin(b));
+                }
+                Err(format!("undefined variable '{n}'"))
+            }
+            Expr::List(items) => {
+                let mut v = Vec::with_capacity(items.len());
+                for i in items {
+                    v.push(self.eval(i, env)?);
+                }
+                Ok(Value::list(v))
+            }
+            Expr::Map(pairs) => {
+                let mut m = BTreeMap::new();
+                for (k, v) in pairs {
+                    let k = key_of(&self.eval(k, env)?)?;
+                    m.insert(k, self.eval(v, env)?);
+                }
+                Ok(Value::Map(Rc::new(RefCell::new(m))))
+            }
+            Expr::Unary(op, x) => {
+                let v = self.eval(x, env)?;
+                match op {
+                    UnOp::Not => Ok(Value::Bool(!v.truthy())),
+                    UnOp::Neg => bcast(&v, &Value::Num(0.0), &|a, _| -a),
+                }
+            }
+            Expr::Binary(op, a, b) => {
+                match op {
+                    BinOp::And => {
+                        let l = self.eval(a, env)?;
+                        if !l.truthy() {
+                            return Ok(Value::Bool(false));
+                        }
+                        return Ok(Value::Bool(self.eval(b, env)?.truthy()));
+                    }
+                    BinOp::Or => {
+                        let l = self.eval(a, env)?;
+                        if l.truthy() {
+                            return Ok(Value::Bool(true));
+                        }
+                        return Ok(Value::Bool(self.eval(b, env)?.truthy()));
+                    }
+                    _ => {}
+                }
+                let l = self.eval(a, env)?;
+                let r = self.eval(b, env)?;
+                match op {
+                    BinOp::Eq => Ok(Value::Bool(values_eq(&l, &r))),
+                    BinOp::Ne => Ok(Value::Bool(!values_eq(&l, &r))),
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare(*op, &l, &r),
+                    _ => arith(*op, &l, &r),
+                }
+            }
+            Expr::Index(b, i) => {
+                let base = self.eval(b, env)?;
+                let idx = self.eval(i, env)?;
+                match &base {
+                    Value::List(l) => {
+                        let l = l.borrow();
+                        Ok(l[norm_index(&idx, l.len())?].clone())
+                    }
+                    Value::Str(s) => {
+                        let chars: Vec<char> = s.chars().collect();
+                        Ok(Value::str(chars[norm_index(&idx, chars.len())?].to_string()))
+                    }
+                    Value::Map(m) => {
+                        let k = key_of(&idx)?;
+                        Ok(m.borrow().get(&k).cloned().unwrap_or(Value::Nil))
+                    }
+                    other => Err(format!("cannot index a {}", other.type_name())),
+                }
+            }
+            Expr::Call(f, args) => {
+                let fv = self.eval(f, env)?;
+                let mut av = Vec::with_capacity(args.len());
+                for a in args {
+                    av.push(self.eval(a, env)?);
+                }
+                self.call_value(&fv, av)
+            }
+            Expr::Lambda(def) => Ok(Value::Func(Rc::new(Closure { def: def.clone(), env: env.clone() }))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> String {
+        let src = src.to_string();
+        // Same large stack the real binary uses, so deep recursion hits our limit, not the OS's.
+        std::thread::Builder::new()
+            .stack_size(512 * 1024 * 1024)
+            .spawn(move || {
+                let mut it = Interp::new();
+                it.capture = Some(String::new());
+                if let Err(e) = it.run(&src) {
+                    return format!("ERR: {e}");
+                }
+                it.capture.unwrap().trim_end().to_string()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn arithmetic_and_precedence() {
+        assert_eq!(run("print(1 + 2 * 3 ^ 2);"), "19");
+        assert_eq!(run("print(-2 ^ 2);"), "-4");
+        assert_eq!(run("let x = 3; print(2x^2);"), "18");
+        assert_eq!(run("print(7 % 3, -7 % 3);"), "1 2");
+    }
+
+    #[test]
+    fn nested_lists_unbounded() {
+        assert_eq!(run("let a = [[1,2],[3,[4,5]]]; print(a[1][1][0], len(a));"), "4 2");
+        assert_eq!(run("let m = []; for i in range(0, 100000) { push(m, [i, [i]]); } print(len(m), m[99999][1][0]);"), "100000 99999");
+        assert_eq!(run("let a = [[0,0],[0,0]]; a[1][0] = 7; print(a);"), "[[0, 0], [7, 0]]");
+    }
+
+    #[test]
+    fn broadcasting() {
+        assert_eq!(run("print([1,2,3] * 2 + [10,20,30]);"), "[12, 24, 36]");
+        assert_eq!(run("print(sqrt([4, 9, [16]]));"), "[2, 3, [4]]");
+    }
+
+    #[test]
+    fn closures_and_recursion() {
+        assert_eq!(run("fn fib(n) { if n < 2 { return n; } return fib(n-1) + fib(n-2); } print(fib(20));"), "6765");
+        assert_eq!(run("fn mk(k) { return |x| x + k; } let f = mk(5); print(f(1), map(f, [1,2]));"), "6 [6, 7]");
+        assert_eq!(run("fn counter() { let c = 0; return fn() { c += 1; return c; }; } let n = counter(); n(); print(n());"), "2");
+    }
+
+    #[test]
+    fn control_flow_and_maps() {
+        assert_eq!(run("let s = 0; for i in range(10) { if i == 3 { continue; } if i == 6 { break; } s += i; } print(s);"), "12");
+        assert_eq!(run("let m = {a: 1, \"b\": [2]}; m[\"c\"] = 3; print(keys(m), m[\"b\"][0]);"), "[\"a\", \"b\", \"c\"] 2");
+        assert_eq!(run("let i = 0; while i < 5 { i += 2; } print(i);"), "6");
+    }
+
+    #[test]
+    fn strings() {
+        assert_eq!(run("print(\"a\" + 1 + \"b\", upper(\"hi\"), split(\"a,b\", \",\"));"), "a1b HI [\"a\", \"b\"]");
+    }
+
+    #[test]
+    fn file_io() {
+        let p = std::env::temp_dir().join("graphlang_test_io.txt");
+        let src = format!(
+            "write_file(\"{0}\", \"x\\ny\"); append_file(\"{0}\", \"\\nz\"); print(lines(\"{0}\"), exists(\"{0}\")); remove_file(\"{0}\"); print(exists(\"{0}\"));",
+            p.display()
+        );
+        assert_eq!(run(&src), "[\"x\", \"y\", \"z\"] true\nfalse");
+    }
+
+    #[test]
+    fn errors_are_reported() {
+        assert!(run("print(undefined_thing);").starts_with("ERR: undefined variable"));
+        assert!(run("let a = [1]; print(a[5]);").contains("out of range"));
+        assert!(run("fn f(n) { return f(n+1); } f(0);").contains("stack overflow"));
+        assert!(run("let = 3;").starts_with("ERR: line 1"));
+    }
+
+    #[test]
+    fn plot_statement_and_fast_path() {
+        let mut it = Interp::new();
+        it.run("let a = 2; plot a*sin(x)+x^2, cos(x); plot(|x| abs(x)); plot(|x| len([x]));").unwrap();
+        let kinds: Vec<bool> = it
+            .scene
+            .items
+            .iter()
+            .map(|i| matches!(i, crate::scene::Item::Func { f: crate::scene::Callable::Fast(_), .. }))
+            .collect();
+        assert_eq!(kinds, vec![true, true, true, false]);
+    }
+}

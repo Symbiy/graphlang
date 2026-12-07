@@ -1,0 +1,23 @@
+// Lists of lists and unbounded sizes: no 10,000-element cap like Desmos.
+let big = [];
+for i in range(0, 200000) { push(big, [i, [i * 2, i * 3]]); }
+print(len(big), big[199999][1][1]);
+
+let grid = fill(3, fill(3, 0));      // note: shares one inner list
+let rows = map(|r| fill(3, r), range(3));
+rows[1][2] = 99;
+print(rows);
+
+// Broadcasting, like Desmos list math
+print([1, 2, 3] * 2 + [10, 20, 30], sqrt([1, 4, 9]));
+
+// File handling
+write_file("demo.txt", "alpha\nbeta");
+append_file("demo.txt", "\ngamma");
+print(lines("demo.txt"), exists("demo.txt"));
+remove_file("demo.txt");
+
+// Closures, recursion, maps
+fn fib(n) { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }
+let m = {name: "fib", values: map(fib, range(10))};
+print(m["name"], m["values"]);

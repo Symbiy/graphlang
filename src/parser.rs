@@ -1,0 +1,414 @@
+use crate::ast::*;
+use crate::lexer::{lex, Tok, Token};
+use std::rc::Rc;
+
+type Res<T> = Result<T, String>;
+
+const KEYWORDS: &[&str] = &[
+    "let", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "plot", "true",
+    "false", "nil",
+];
+
+pub fn parse(src: &str) -> Res<Vec<Stmt>> {
+    let mut p = Parser { t: lex(src)?, p: 0 };
+    let mut out = Vec::new();
+    while *p.peek() != Tok::Eof {
+        out.push(p.stmt()?);
+    }
+    Ok(out)
+}
+
+struct Parser {
+    t: Vec<Token>,
+    p: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.t[self.p].tok
+    }
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.t[(self.p + n).min(self.t.len() - 1)].tok
+    }
+    fn line(&self) -> usize {
+        self.t[self.p].line
+    }
+    fn bump(&mut self) -> Tok {
+        let t = self.t[self.p].tok.clone();
+        if self.p < self.t.len() - 1 {
+            self.p += 1;
+        }
+        t
+    }
+    fn is_p(&self, s: &str) -> bool {
+        matches!(self.peek(), Tok::P(x) if *x == s)
+    }
+    fn eat_p(&mut self, s: &str) -> bool {
+        if self.is_p(s) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_p(&mut self, s: &str) -> Res<()> {
+        if self.eat_p(s) {
+            Ok(())
+        } else {
+            Err(format!("line {}: expected '{}', found {}", self.line(), s, self.describe()))
+        }
+    }
+    fn describe(&self) -> String {
+        match self.peek() {
+            Tok::Num(n) => format!("number {n}"),
+            Tok::Str(_) => "string".into(),
+            Tok::Ident(i) => format!("'{i}'"),
+            Tok::P(p) => format!("'{p}'"),
+            Tok::Eof => "end of input".into(),
+        }
+    }
+    fn is_kw(&self, s: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(x) if x == s)
+    }
+    fn eat_kw(&mut self, s: &str) -> bool {
+        if self.is_kw(s) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn ident(&mut self) -> Res<String> {
+        match self.peek().clone() {
+            Tok::Ident(n) if !KEYWORDS.contains(&n.as_str()) => {
+                self.bump();
+                Ok(n)
+            }
+            _ => Err(format!("line {}: expected a name, found {}", self.line(), self.describe())),
+        }
+    }
+
+    fn block(&mut self) -> Res<Vec<Stmt>> {
+        self.expect_p("{")?;
+        let mut out = Vec::new();
+        while !self.is_p("}") {
+            if *self.peek() == Tok::Eof {
+                return Err(format!("line {}: missing '}}'", self.line()));
+            }
+            out.push(self.stmt()?);
+        }
+        self.expect_p("}")?;
+        Ok(out)
+    }
+
+    fn end_stmt(&mut self) -> Res<()> {
+        if self.eat_p(";") || self.is_p("}") || *self.peek() == Tok::Eof {
+            Ok(())
+        } else {
+            Err(format!("line {}: expected ';', found {}", self.line(), self.describe()))
+        }
+    }
+
+    fn params(&mut self, close: &str) -> Res<Vec<String>> {
+        let mut ps = Vec::new();
+        while !self.is_p(close) {
+            ps.push(self.ident()?);
+            if !self.eat_p(",") {
+                break;
+            }
+        }
+        self.expect_p(close)?;
+        Ok(ps)
+    }
+
+    fn stmt(&mut self) -> Res<Stmt> {
+        if self.eat_kw("let") {
+            let n = self.ident()?;
+            self.expect_p("=")?;
+            let e = self.expr()?;
+            self.end_stmt()?;
+            return Ok(Stmt::Let(n, e));
+        }
+        if self.is_kw("fn") && matches!(self.peek_at(1), Tok::Ident(_)) {
+            self.bump();
+            let name = self.ident()?;
+            self.expect_p("(")?;
+            let params = self.params(")")?;
+            let body = self.block()?;
+            return Ok(Stmt::Fn(Rc::new(LambdaDef { name, params, body })));
+        }
+        if self.eat_kw("if") {
+            let mut arms = Vec::new();
+            let c = self.expr()?;
+            arms.push((c, self.block()?));
+            let mut els = None;
+            while self.eat_kw("else") {
+                if self.eat_kw("if") {
+                    let c = self.expr()?;
+                    arms.push((c, self.block()?));
+                } else {
+                    els = Some(self.block()?);
+                    break;
+                }
+            }
+            return Ok(Stmt::If(arms, els));
+        }
+        if self.eat_kw("while") {
+            let c = self.expr()?;
+            return Ok(Stmt::While(c, self.block()?));
+        }
+        if self.eat_kw("for") {
+            let v = self.ident()?;
+            if !self.eat_kw("in") {
+                return Err(format!("line {}: expected 'in'", self.line()));
+            }
+            let it = self.expr()?;
+            return Ok(Stmt::For(v, it, self.block()?));
+        }
+        if self.eat_kw("return") {
+            let e = if self.is_p(";") || self.is_p("}") || *self.peek() == Tok::Eof {
+                None
+            } else {
+                Some(self.expr()?)
+            };
+            self.end_stmt()?;
+            return Ok(Stmt::Return(e));
+        }
+        if self.eat_kw("break") {
+            self.end_stmt()?;
+            return Ok(Stmt::Break);
+        }
+        if self.eat_kw("continue") {
+            self.end_stmt()?;
+            return Ok(Stmt::Continue);
+        }
+        if self.eat_kw("plot") {
+            // `plot e1, e2;` plots each expression as a function of x.
+            let mut calls = Vec::new();
+            loop {
+                let e = self.expr()?;
+                let f = match e {
+                    Expr::Lambda(_) => e,
+                    other => Expr::Lambda(Rc::new(LambdaDef {
+                        name: "<plot>".into(),
+                        params: vec!["x".into()],
+                        body: vec![Stmt::Return(Some(other))],
+                    })),
+                };
+                calls.push(Stmt::Expr(Expr::Call(Box::new(Expr::Var("plot".into())), vec![f])));
+                if !self.eat_p(",") {
+                    break;
+                }
+            }
+            self.end_stmt()?;
+            // Multiple plots: wrap by returning the first and pushing the rest into an if-true block.
+            if calls.len() == 1 {
+                return Ok(calls.pop().unwrap());
+            }
+            return Ok(Stmt::If(vec![(Expr::Bool(true), calls)], None));
+        }
+        let e = self.expr()?;
+        for (tok, op) in [("+=", BinOp::Add), ("-=", BinOp::Sub), ("*=", BinOp::Mul), ("/=", BinOp::Div)] {
+            if self.eat_p(tok) {
+                let rhs = self.expr()?;
+                self.end_stmt()?;
+                let v = Expr::Binary(op, Box::new(e.clone()), Box::new(rhs));
+                return Ok(Stmt::Assign(e, v));
+            }
+        }
+        if self.eat_p("=") {
+            let rhs = self.expr()?;
+            self.end_stmt()?;
+            return Ok(Stmt::Assign(e, rhs));
+        }
+        self.end_stmt()?;
+        Ok(Stmt::Expr(e))
+    }
+
+    pub fn expr(&mut self) -> Res<Expr> {
+        self.bin(1)
+    }
+
+    fn binop(&self) -> Option<(BinOp, u8)> {
+        let Tok::P(p) = self.peek() else { return None };
+        Some(match *p {
+            "||" => (BinOp::Or, 1),
+            "&&" => (BinOp::And, 2),
+            "==" => (BinOp::Eq, 3),
+            "!=" => (BinOp::Ne, 3),
+            "<" => (BinOp::Lt, 4),
+            "<=" => (BinOp::Le, 4),
+            ">" => (BinOp::Gt, 4),
+            ">=" => (BinOp::Ge, 4),
+            "+" => (BinOp::Add, 5),
+            "-" => (BinOp::Sub, 5),
+            "*" => (BinOp::Mul, 6),
+            "/" => (BinOp::Div, 6),
+            "%" => (BinOp::Mod, 6),
+            _ => return None,
+        })
+    }
+
+    fn bin(&mut self, min: u8) -> Res<Expr> {
+        let mut lhs = self.unary()?;
+        while let Some((op, pr)) = self.binop() {
+            if pr < min {
+                break;
+            }
+            self.bump();
+            let rhs = self.bin(pr + 1)?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn unary(&mut self) -> Res<Expr> {
+        if self.eat_p("-") {
+            return Ok(Expr::Unary(UnOp::Neg, Box::new(self.unary()?)));
+        }
+        if self.eat_p("!") {
+            return Ok(Expr::Unary(UnOp::Not, Box::new(self.unary()?)));
+        }
+        self.power()
+    }
+
+    fn implicit_next(&self) -> bool {
+        match self.peek() {
+            Tok::Ident(n) => !KEYWORDS.contains(&n.as_str()),
+            Tok::P("(") => true,
+            _ => false,
+        }
+    }
+
+    fn power(&mut self) -> Res<Expr> {
+        let base = self.postfix()?;
+        // Desmos-style implicit multiplication: `2x^2` means 2*(x^2).
+        if matches!(base, Expr::Num(_)) && self.implicit_next() {
+            let rhs = self.power()?;
+            return Ok(Expr::Binary(BinOp::Mul, Box::new(base), Box::new(rhs)));
+        }
+        if self.eat_p("^") {
+            let rhs = self.unary()?;
+            return Ok(Expr::Binary(BinOp::Pow, Box::new(base), Box::new(rhs)));
+        }
+        Ok(base)
+    }
+
+    fn postfix(&mut self) -> Res<Expr> {
+        let mut e = self.primary()?;
+        loop {
+            if self.eat_p("(") {
+                let mut args = Vec::new();
+                while !self.is_p(")") {
+                    args.push(self.expr()?);
+                    if !self.eat_p(",") {
+                        break;
+                    }
+                }
+                self.expect_p(")")?;
+                e = Expr::Call(Box::new(e), args);
+            } else if self.eat_p("[") {
+                let i = self.expr()?;
+                self.expect_p("]")?;
+                e = Expr::Index(Box::new(e), Box::new(i));
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn primary(&mut self) -> Res<Expr> {
+        let line = self.line();
+        match self.peek().clone() {
+            Tok::Num(n) => {
+                self.bump();
+                Ok(Expr::Num(n))
+            }
+            Tok::Str(s) => {
+                self.bump();
+                Ok(Expr::Str(s))
+            }
+            Tok::Ident(n) => match n.as_str() {
+                "true" => {
+                    self.bump();
+                    Ok(Expr::Bool(true))
+                }
+                "false" => {
+                    self.bump();
+                    Ok(Expr::Bool(false))
+                }
+                "nil" => {
+                    self.bump();
+                    Ok(Expr::Nil)
+                }
+                "fn" => {
+                    self.bump();
+                    self.expect_p("(")?;
+                    let params = self.params(")")?;
+                    let body = self.block()?;
+                    Ok(Expr::Lambda(Rc::new(LambdaDef { name: "<fn>".into(), params, body })))
+                }
+                _ if KEYWORDS.contains(&n.as_str()) => {
+                    Err(format!("line {line}: unexpected keyword '{n}'"))
+                }
+                _ => {
+                    self.bump();
+                    Ok(Expr::Var(n))
+                }
+            },
+            Tok::P("(") => {
+                self.bump();
+                let e = self.expr()?;
+                self.expect_p(")")?;
+                Ok(e)
+            }
+            Tok::P("[") => {
+                self.bump();
+                let mut items = Vec::new();
+                while !self.is_p("]") {
+                    items.push(self.expr()?);
+                    if !self.eat_p(",") {
+                        break;
+                    }
+                }
+                self.expect_p("]")?;
+                Ok(Expr::List(items))
+            }
+            Tok::P("{") => {
+                self.bump();
+                let mut pairs = Vec::new();
+                while !self.is_p("}") {
+                    let key = match (self.peek().clone(), self.peek_at(1).clone()) {
+                        (Tok::Ident(k), Tok::P(":")) => {
+                            self.bump();
+                            Expr::Str(k)
+                        }
+                        _ => self.expr()?,
+                    };
+                    self.expect_p(":")?;
+                    pairs.push((key, self.expr()?));
+                    if !self.eat_p(",") {
+                        break;
+                    }
+                }
+                self.expect_p("}")?;
+                Ok(Expr::Map(pairs))
+            }
+            Tok::P("|") | Tok::P("||") => {
+                let params = if self.eat_p("||") {
+                    Vec::new()
+                } else {
+                    self.bump();
+                    self.params("|")?
+                };
+                let body = self.expr()?;
+                Ok(Expr::Lambda(Rc::new(LambdaDef {
+                    name: "<lambda>".into(),
+                    params,
+                    body: vec![Stmt::Return(Some(body))],
+                })))
+            }
+            _ => Err(format!("line {line}: unexpected {}", self.describe())),
+        }
+    }
+}

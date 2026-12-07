@@ -1,0 +1,107 @@
+use graphlang::{interp::Interp, pack, render};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+const HELP: &str = "GraphLang - a graphing programming language
+
+USAGE:
+  gl run <file.gl> [--svg out.svg] [--png out.png] [--size WxH]
+  gl build <file.gl> -o <output>     make a standalone executable
+  gl repl                            interactive prompt
+  gl --help";
+
+fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_stem: &str) -> Result<(), String> {
+    if it.scene.items.is_empty() {
+        return Ok(());
+    }
+    let (mut svg, png) = (svg, png);
+    if svg.is_none() && png.is_none() {
+        // No window backend is compiled into this build; fall back to a file.
+        svg = Some(PathBuf::from(format!("{default_stem}.svg")));
+        eprintln!("note: no window backend in this build; writing the graph to a file instead");
+    }
+    if let Some(p) = svg {
+        std::fs::write(&p, render::render_svg(it)).map_err(|e| e.to_string())?;
+        eprintln!("wrote {}", p.display());
+    }
+    if let Some(p) = png {
+        std::fs::write(&p, render::render_png(it)).map_err(|e| e.to_string())?;
+        eprintln!("wrote {}", p.display());
+    }
+    if let Some(e) = it.callback_err.take() {
+        eprintln!("warning: error while plotting: {e}");
+    }
+    Ok(())
+}
+
+fn real_main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // App mode: this executable carries its own program.
+    if let Some(src) = pack::embedded_script() {
+        let mut it = Interp::new();
+        it.run(&src)?;
+        let stem = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or("graph".into());
+        return finish(&mut it, None, None, &stem);
+    }
+
+    let opt = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    match args.first().map(|s| s.as_str()) {
+        Some("run") => {
+            let file = args.get(1).ok_or("usage: gl run <file.gl>")?;
+            let src = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            let mut it = Interp::new();
+            if let Some(sz) = opt("--size") {
+                let (w, h) = sz.split_once('x').ok_or("--size expects WxH")?;
+                it.scene.width = w.parse().map_err(|_| "bad width")?;
+                it.scene.height = h.parse().map_err(|_| "bad height")?;
+            }
+            it.run(&src)?;
+            let stem = std::path::Path::new(file).with_extension("");
+            finish(&mut it, opt("--svg").map(Into::into), opt("--png").map(Into::into), &stem.to_string_lossy())
+        }
+        Some("build") => {
+            let file = args.get(1).ok_or("usage: gl build <file.gl> -o <output>")?;
+            let out = opt("-o").ok_or("missing -o <output>")?;
+            let src = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            graphlang::parser::parse(&src)?; // fail early on syntax errors
+            pack::build(&src, std::path::Path::new(&out)).map_err(|e| e.to_string())?;
+            eprintln!("built {out}");
+            Ok(())
+        }
+        Some("repl") => {
+            let mut it = Interp::new();
+            let stdin = std::io::stdin();
+            loop {
+                print!(">> ");
+                std::io::stdout().flush().ok();
+                let mut line = String::new();
+                if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                    return Ok(());
+                }
+                match it.run_repl(&line) {
+                    Ok(Some(v)) if !matches!(v, graphlang::interp::Value::Nil) => println!("{}", v.repr()),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+        }
+        _ => {
+            println!("{HELP}");
+            Ok(())
+        }
+    }
+}
+
+fn main() {
+    // Deep recursion in user programs needs a big stack.
+    let h = std::thread::Builder::new().stack_size(512 * 1024 * 1024).spawn(real_main).unwrap();
+    match h.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        Err(_) => std::process::exit(101),
+    }
+}

@@ -1,0 +1,4 @@
+title("Parametric spiral with slow-path function");
+fn wobble(t) { return t * cos(t) + 0.3 * sin(5 * t); }   // full function: uses the interpreter path
+parametric(wobble, |t| t * sin(t), 0, 6 * pi, "blue");
+view(-20, 20, -14, 14);

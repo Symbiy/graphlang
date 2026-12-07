@@ -1,0 +1,549 @@
+use crate::ast::Stmt;
+use crate::fast::{self, Lookup, Op, Program, F1S, F2S};
+use crate::interp::{bcast, key_of, norm_index, to_f, values_eq, Interp, Res, Value};
+use crate::scene::{Callable, Color, Item, View};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+const OTHERS: &[&str] = &[
+    "print", "len", "push", "pop", "insert", "remove", "range", "map", "filter", "reduce", "sum", "prod",
+    "sort", "reverse", "slice", "contains", "join", "zip", "linspace", "concat", "fill", "keys",
+    "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
+    "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
+    "remove_file", "input", "time", "random", "exit", "type", "assert", "min", "max", "log", "plot",
+    "points", "line", "parametric", "implicit", "view", "title", "size", "grid",
+];
+
+pub fn find(name: &str) -> Option<&'static str> {
+    if let Some(i) = fast::f1_index(name) {
+        return Some(F1S[i].0);
+    }
+    if let Some(i) = fast::f2_index(name) {
+        return Some(F2S[i].0);
+    }
+    OTHERS.iter().find(|n| **n == name).copied()
+}
+
+pub fn range_params(a: &[f64]) -> Res<(f64, f64, f64)> {
+    let (s, e, st) = match a.len() {
+        1 => (0.0, a[0], 1.0),
+        2 => (a[0], a[1], 1.0),
+        3 => (a[0], a[1], a[2]),
+        _ => return Err("range expects 1 to 3 arguments".into()),
+    };
+    if st == 0.0 || !st.is_finite() {
+        return Err("range step must be non-zero".into());
+    }
+    Ok((s, if st > 0.0 { e } else { e }, st))
+}
+
+fn arity(a: &[Value], min: usize, max: usize, name: &str) -> Res<()> {
+    if a.len() < min || a.len() > max {
+        let exp = if min == max { format!("{min}") } else { format!("{min}-{max}") };
+        return Err(format!("{name} expects {exp} argument(s), got {}", a.len()));
+    }
+    Ok(())
+}
+
+fn num(a: &[Value], i: usize, name: &str) -> Res<f64> {
+    match a.get(i) {
+        Some(v) => to_f(v).map_err(|e| format!("{name}: argument {}: {e}", i + 1)),
+        None => Err(format!("{name}: missing argument {}", i + 1)),
+    }
+}
+
+fn string(a: &[Value], i: usize, name: &str) -> Res<String> {
+    match a.get(i) {
+        Some(Value::Str(s)) => Ok(s.to_string()),
+        Some(v) => Err(format!("{name}: argument {} must be a string, got {}", i + 1, v.type_name())),
+        None => Err(format!("{name}: missing argument {}", i + 1)),
+    }
+}
+
+fn list(a: &[Value], i: usize, name: &str) -> Res<Rc<RefCell<Vec<Value>>>> {
+    match a.get(i) {
+        Some(Value::List(l)) => Ok(l.clone()),
+        Some(v) => Err(format!("{name}: argument {} must be a list, got {}", i + 1, v.type_name())),
+        None => Err(format!("{name}: missing argument {}", i + 1)),
+    }
+}
+
+fn map_unary(v: &Value, f: fast::F1) -> Res<Value> {
+    match v {
+        Value::List(l) => {
+            let r: Res<Vec<Value>> = l.borrow().iter().map(|x| map_unary(x, f)).collect();
+            Ok(Value::list(r?))
+        }
+        other => Ok(Value::Num(f(to_f(other)?))),
+    }
+}
+
+fn flatten_nums(a: &[Value], out: &mut Vec<f64>) -> Res<()> {
+    for v in a {
+        match v {
+            Value::List(l) => flatten_nums(&l.borrow(), out)?,
+            other => out.push(to_f(other)?),
+        }
+    }
+    Ok(())
+}
+
+fn color_arg(a: &[Value], i: usize, name: &str) -> Res<Option<Color>> {
+    match a.get(i) {
+        None | Some(Value::Nil) => Ok(None),
+        Some(Value::Str(s)) => Color::parse(s).map(Some).ok_or(format!("{name}: unknown color '{s}'")),
+        Some(v) => Err(format!("{name}: color must be a string, got {}", v.type_name())),
+    }
+}
+
+pub fn make_callable(v: &Value, nvars: usize, what: &str) -> Res<Callable> {
+    match v {
+        Value::Func(c) => {
+            if c.def.params.len() != nvars {
+                return Err(format!(
+                    "{what}: function must take {nvars} parameter(s), but takes {}",
+                    c.def.params.len()
+                ));
+            }
+            if let [Stmt::Return(Some(e))] = &c.def.body[..] {
+                let params: Vec<&str> = c.def.params.iter().map(|s| s.as_str()).collect();
+                let env = c.env.clone();
+                let look = move |n: &str| match env.get(n) {
+                    Some(Value::Num(v)) => Lookup::Num(v),
+                    Some(Value::Bool(b)) => Lookup::Num(b as u8 as f64),
+                    Some(_) => Lookup::Other,
+                    None => Lookup::Missing,
+                };
+                if let Some(p) = fast::compile(e, &params, &look) {
+                    return Ok(Callable::Fast(p));
+                }
+            }
+            Ok(Callable::Slow(v.clone()))
+        }
+        Value::Builtin(n) if nvars == 1 => match fast::f1_index(n) {
+            Some(i) => Ok(Callable::Fast(Program { ops: vec![Op::Var(0), Op::F1(i)], nvars: 1, depth: 1 })),
+            None => Err(format!("{what}: '{n}' cannot be plotted")),
+        },
+        _ => Err(format!("{what}: expected a function, got {}", v.type_name())),
+    }
+}
+
+fn pairs(v: &Value, name: &str) -> Res<Vec<(f64, f64)>> {
+    let Value::List(l) = v else { return Err(format!("{name}: expected a list of [x, y] pairs")) };
+    let mut out = Vec::new();
+    for p in l.borrow().iter() {
+        match p {
+            Value::List(xy) if xy.borrow().len() == 2 => {
+                let xy = xy.borrow();
+                out.push((to_f(&xy[0])?, to_f(&xy[1])?));
+            }
+            _ => return Err(format!("{name}: every point must be a [x, y] list")),
+        }
+    }
+    Ok(out)
+}
+
+fn sort_key_cmp(a: &Value, b: &Value) -> Res<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => Ok(x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)),
+        (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
+        _ => Err("sort: values must be all numbers or all strings".into()),
+    }
+}
+
+pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
+    use Value::*;
+    match name {
+        "print" => {
+            let s: Vec<String> = a.iter().map(|v| v.display()).collect();
+            it.out(&s.join(" "));
+            Ok(Nil)
+        }
+        "len" => {
+            arity(&a, 1, 1, name)?;
+            match &a[0] {
+                List(l) => Ok(Num(l.borrow().len() as f64)),
+                Str(s) => Ok(Num(s.chars().count() as f64)),
+                Map(m) => Ok(Num(m.borrow().len() as f64)),
+                v => Err(format!("len: cannot take length of a {}", v.type_name())),
+            }
+        }
+        "push" => {
+            arity(&a, 2, 2, name)?;
+            list(&a, 0, name)?.borrow_mut().push(a[1].clone());
+            Ok(Nil)
+        }
+        "pop" => {
+            arity(&a, 1, 1, name)?;
+            list(&a, 0, name)?.borrow_mut().pop().ok_or("pop: list is empty".into())
+        }
+        "insert" => {
+            arity(&a, 3, 3, name)?;
+            let l = list(&a, 0, name)?;
+            let n = l.borrow().len();
+            let i = num(&a, 1, name)? as i64;
+            let i = if i < 0 { i + n as i64 } else { i };
+            if i < 0 || i as usize > n {
+                return Err("insert: index out of range".into());
+            }
+            l.borrow_mut().insert(i as usize, a[2].clone());
+            Ok(Nil)
+        }
+        "remove" => {
+            arity(&a, 2, 2, name)?;
+            match &a[0] {
+                List(l) => {
+                    let k = norm_index(&a[1], l.borrow().len())?;
+                    Ok(l.borrow_mut().remove(k))
+                }
+                Map(m) => Ok(m.borrow_mut().remove(&key_of(&a[1])?).unwrap_or(Nil)),
+                v => Err(format!("remove: cannot remove from a {}", v.type_name())),
+            }
+        }
+        "range" => {
+            let nums: Res<Vec<f64>> = a.iter().map(to_f).collect();
+            let (s, e, st) = range_params(&nums?)?;
+            let n = ((e - s) / st).ceil().max(0.0) as usize;
+            Ok(Value::list((0..n).map(|k| Num(s + k as f64 * st)).collect()))
+        }
+        "map" => {
+            arity(&a, 2, 2, name)?;
+            let items = list(&a, 1, name)?.borrow().clone();
+            let mut out = Vec::with_capacity(items.len());
+            for v in items {
+                out.push(it.call_value(&a[0], vec![v])?);
+            }
+            Ok(Value::list(out))
+        }
+        "filter" => {
+            arity(&a, 2, 2, name)?;
+            let items = list(&a, 1, name)?.borrow().clone();
+            let mut out = Vec::new();
+            for v in items {
+                if it.call_value(&a[0], vec![v.clone()])?.truthy() {
+                    out.push(v);
+                }
+            }
+            Ok(Value::list(out))
+        }
+        "reduce" => {
+            arity(&a, 2, 3, name)?;
+            let items = list(&a, 1, name)?.borrow().clone();
+            let mut iter = items.into_iter();
+            let mut acc = match a.get(2) {
+                Some(v) => v.clone(),
+                None => iter.next().ok_or("reduce: empty list needs an initial value")?,
+            };
+            for v in iter {
+                acc = it.call_value(&a[0], vec![acc, v])?;
+            }
+            Ok(acc)
+        }
+        "sum" | "prod" => {
+            let mut v = Vec::new();
+            flatten_nums(&a, &mut v)?;
+            Ok(Num(if name == "sum" { v.iter().sum() } else { v.iter().product() }))
+        }
+        "min" | "max" => {
+            let mut v = Vec::new();
+            flatten_nums(&a, &mut v)?;
+            if v.is_empty() {
+                return Err(format!("{name}: no values"));
+            }
+            let f: fn(f64, f64) -> f64 = if name == "min" { f64::min } else { f64::max };
+            Ok(Num(v.iter().copied().fold(v[0], f)))
+        }
+        "log" => {
+            arity(&a, 1, 2, name)?;
+            if a.len() == 1 {
+                map_unary(&a[0], f64::ln)
+            } else {
+                bcast(&a[0], &a[1], &|x, b| x.ln() / b.ln())
+            }
+        }
+        "sort" => {
+            arity(&a, 1, 2, name)?;
+            let items = list(&a, 0, name)?.borrow().clone();
+            let keys: Vec<Value> = match a.get(1) {
+                Some(f) => {
+                    let mut ks = Vec::new();
+                    for v in &items {
+                        ks.push(it.call_value(f, vec![v.clone()])?);
+                    }
+                    ks
+                }
+                None => items.clone(),
+            };
+            let mut idx: Vec<usize> = (0..items.len()).collect();
+            let mut err = None;
+            idx.sort_by(|&x, &y| match sort_key_cmp(&keys[x], &keys[y]) {
+                Ok(o) => o,
+                Err(e) => {
+                    err = Some(e);
+                    std::cmp::Ordering::Equal
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            Ok(Value::list(idx.into_iter().map(|i| items[i].clone()).collect()))
+        }
+        "reverse" => {
+            arity(&a, 1, 1, name)?;
+            match &a[0] {
+                List(l) => Ok(Value::list(l.borrow().iter().rev().cloned().collect())),
+                Str(s) => Ok(Value::str(s.chars().rev().collect::<String>())),
+                v => Err(format!("reverse: cannot reverse a {}", v.type_name())),
+            }
+        }
+        "slice" => {
+            arity(&a, 2, 3, name)?;
+            let len = match &a[0] {
+                List(l) => l.borrow().len(),
+                Str(s) => s.chars().count(),
+                v => return Err(format!("slice: cannot slice a {}", v.type_name())),
+            } as i64;
+            let fix = |x: f64| -> usize {
+                let i = x as i64;
+                (if i < 0 { i + len } else { i }).clamp(0, len) as usize
+            };
+            let s = fix(num(&a, 1, name)?);
+            let e = if a.len() == 3 { fix(num(&a, 2, name)?) } else { len as usize };
+            let e = e.max(s);
+            match &a[0] {
+                List(l) => Ok(Value::list(l.borrow()[s..e].to_vec())),
+                Str(st) => Ok(Value::str(st.chars().skip(s).take(e - s).collect::<String>())),
+                _ => unreachable!(),
+            }
+        }
+        "contains" => {
+            arity(&a, 2, 2, name)?;
+            match &a[0] {
+                List(l) => Ok(Bool(l.borrow().iter().any(|v| values_eq(v, &a[1])))),
+                Str(s) => Ok(Bool(s.contains(&string(&a, 1, name)?))),
+                Map(m) => Ok(Bool(m.borrow().contains_key(&key_of(&a[1])?))),
+                v => Err(format!("contains: cannot search a {}", v.type_name())),
+            }
+        }
+        "join" => {
+            arity(&a, 1, 2, name)?;
+            let sep = if a.len() == 2 { string(&a, 1, name)? } else { String::new() };
+            let parts: Vec<String> = list(&a, 0, name)?.borrow().iter().map(|v| v.display()).collect();
+            Ok(Value::str(parts.join(&sep)))
+        }
+        "zip" => {
+            arity(&a, 2, 2, name)?;
+            let (x, y) = (list(&a, 0, name)?, list(&a, 1, name)?);
+            let r = x.borrow().iter().zip(y.borrow().iter()).map(|(p, q)| Value::list(vec![p.clone(), q.clone()])).collect();
+            Ok(Value::list(r))
+        }
+        "linspace" => {
+            arity(&a, 3, 3, name)?;
+            let (s, e, n) = (num(&a, 0, name)?, num(&a, 1, name)?, num(&a, 2, name)? as usize);
+            Ok(Value::list(
+                (0..n).map(|i| Num(if n == 1 { s } else { s + (e - s) * i as f64 / (n - 1) as f64 })).collect(),
+            ))
+        }
+        "concat" => {
+            let mut out = Vec::new();
+            for i in 0..a.len() {
+                out.extend(list(&a, i, name)?.borrow().iter().cloned());
+            }
+            Ok(Value::list(out))
+        }
+        "fill" => {
+            arity(&a, 2, 2, name)?;
+            let n = num(&a, 0, name)? as usize;
+            Ok(Value::list(vec![a[1].clone(); n]))
+        }
+        "keys" | "values" => {
+            arity(&a, 1, 1, name)?;
+            match &a[0] {
+                Map(m) => Ok(Value::list(if name == "keys" {
+                    m.borrow().keys().map(Value::str).collect()
+                } else {
+                    m.borrow().values().cloned().collect()
+                })),
+                v => Err(format!("{name}: expected a map, got {}", v.type_name())),
+            }
+        }
+        "has" => {
+            arity(&a, 2, 2, name)?;
+            match &a[0] {
+                Map(m) => Ok(Bool(m.borrow().contains_key(&key_of(&a[1])?))),
+                v => Err(format!("has: expected a map, got {}", v.type_name())),
+            }
+        }
+        "str" => {
+            arity(&a, 1, 1, name)?;
+            Ok(Value::str(a[0].display()))
+        }
+        "num" => {
+            arity(&a, 1, 1, name)?;
+            match &a[0] {
+                Str(s) => Ok(Num(s.trim().parse::<f64>().unwrap_or(f64::NAN))),
+                v => Ok(Num(to_f(v)?)),
+            }
+        }
+        "split" => {
+            arity(&a, 2, 2, name)?;
+            let (s, sep) = (string(&a, 0, name)?, string(&a, 1, name)?);
+            Ok(Value::list(s.split(sep.as_str()).map(Value::str).collect()))
+        }
+        "trim" => Ok(Value::str(string(&a, 0, name)?.trim())),
+        "upper" => Ok(Value::str(string(&a, 0, name)?.to_uppercase())),
+        "lower" => Ok(Value::str(string(&a, 0, name)?.to_lowercase())),
+        "replace" => {
+            arity(&a, 3, 3, name)?;
+            Ok(Value::str(string(&a, 0, name)?.replace(&string(&a, 1, name)?, &string(&a, 2, name)?)))
+        }
+        "starts_with" => Ok(Bool(string(&a, 0, name)?.starts_with(&string(&a, 1, name)?))),
+        "ends_with" => Ok(Bool(string(&a, 0, name)?.ends_with(&string(&a, 1, name)?))),
+        "chars" => Ok(Value::list(string(&a, 0, name)?.chars().map(|c| Value::str(c.to_string())).collect())),
+        "read_file" => {
+            let p = string(&a, 0, name)?;
+            std::fs::read_to_string(&p).map(Value::str).map_err(|e| format!("read_file '{p}': {e}"))
+        }
+        "write_file" | "append_file" => {
+            arity(&a, 2, 2, name)?;
+            let (p, c) = (string(&a, 0, name)?, a[1].display());
+            let r = if name == "write_file" {
+                std::fs::write(&p, c)
+            } else {
+                use std::io::Write;
+                std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(c.as_bytes()))
+            };
+            r.map(|_| Nil).map_err(|e| format!("{name} '{p}': {e}"))
+        }
+        "exists" => Ok(Bool(std::path::Path::new(&string(&a, 0, name)?).exists())),
+        "lines" => {
+            let p = string(&a, 0, name)?;
+            let t = std::fs::read_to_string(&p).map_err(|e| format!("lines '{p}': {e}"))?;
+            Ok(Value::list(t.lines().map(Value::str).collect()))
+        }
+        "list_dir" => {
+            let p = string(&a, 0, name)?;
+            let rd = std::fs::read_dir(&p).map_err(|e| format!("list_dir '{p}': {e}"))?;
+            let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            Ok(Value::list(names.into_iter().map(Value::str).collect()))
+        }
+        "remove_file" => {
+            let p = string(&a, 0, name)?;
+            std::fs::remove_file(&p).map(|_| Nil).map_err(|e| format!("remove_file '{p}': {e}"))
+        }
+        "input" => {
+            if let Some(p) = a.first() {
+                print!("{}", p.display());
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+            }
+            let mut s = String::new();
+            std::io::stdin().read_line(&mut s).map_err(|e| e.to_string())?;
+            Ok(Value::str(s.trim_end_matches(['\n', '\r'])))
+        }
+        "time" => Ok(Num(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0))),
+        "random" => {
+            let mut x = it.rng;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            it.rng = x;
+            Ok(Num((x >> 11) as f64 / (1u64 << 53) as f64))
+        }
+        "exit" => std::process::exit(if a.is_empty() { 0 } else { num(&a, 0, name)? as i32 }),
+        "type" => {
+            arity(&a, 1, 1, name)?;
+            Ok(Value::str(a[0].type_name()))
+        }
+        "assert" => {
+            arity(&a, 1, 2, name)?;
+            if a[0].truthy() {
+                Ok(Nil)
+            } else {
+                Err(format!("assertion failed{}", a.get(1).map(|m| format!(": {}", m.display())).unwrap_or_default()))
+            }
+        }
+        // ---- graphing ----
+        "plot" => {
+            arity(&a, 1, 2, name)?;
+            let f = make_callable(&a[0], 1, "plot")?;
+            let color = color_arg(&a, 1, name)?;
+            it.scene.items.push(Item::Func { f, color });
+            Ok(Nil)
+        }
+        "points" => {
+            arity(&a, 1, 2, name)?;
+            let pts = pairs(&a[0], name)?;
+            let color = color_arg(&a, 1, name)?;
+            it.scene.items.push(Item::Points { pts, color });
+            Ok(Nil)
+        }
+        "line" => {
+            arity(&a, 4, 5, name)?;
+            let (x0, y0, x1, y1) = (num(&a, 0, name)?, num(&a, 1, name)?, num(&a, 2, name)?, num(&a, 3, name)?);
+            let color = color_arg(&a, 4, name)?;
+            it.scene.items.push(Item::Segment { a: (x0, y0), b: (x1, y1), color });
+            Ok(Nil)
+        }
+        "parametric" => {
+            arity(&a, 4, 5, name)?;
+            let fx = make_callable(&a[0], 1, "parametric")?;
+            let fy = make_callable(&a[1], 1, "parametric")?;
+            let (t0, t1) = (num(&a, 2, name)?, num(&a, 3, name)?);
+            let color = color_arg(&a, 4, name)?;
+            it.scene.items.push(Item::Param { fx, fy, t0, t1, color });
+            Ok(Nil)
+        }
+        "implicit" => {
+            arity(&a, 1, 2, name)?;
+            let f = make_callable(&a[0], 2, "implicit")?;
+            let color = color_arg(&a, 1, name)?;
+            it.scene.items.push(Item::Implicit { f, color });
+            Ok(Nil)
+        }
+        "view" => {
+            arity(&a, 4, 4, name)?;
+            let v = View { xmin: num(&a, 0, name)?, xmax: num(&a, 1, name)?, ymin: num(&a, 2, name)?, ymax: num(&a, 3, name)? };
+            if !(v.xmin < v.xmax && v.ymin < v.ymax) {
+                return Err("view: need xmin < xmax and ymin < ymax".into());
+            }
+            it.scene.view = Some(v);
+            Ok(Nil)
+        }
+        "title" => {
+            it.scene.title = string(&a, 0, name)?;
+            Ok(Nil)
+        }
+        "size" => {
+            arity(&a, 2, 2, name)?;
+            it.scene.width = (num(&a, 0, name)? as u32).clamp(64, 8192);
+            it.scene.height = (num(&a, 1, name)? as u32).clamp(64, 8192);
+            Ok(Nil)
+        }
+        "grid" => {
+            arity(&a, 1, 1, name)?;
+            it.scene.grid = a[0].truthy();
+            Ok(Nil)
+        }
+        _ => {
+            if let Some(i) = fast::f1_index(name) {
+                arity(&a, 1, 1, name)?;
+                return map_unary(&a[0], F1S[i].1);
+            }
+            if let Some(i) = fast::f2_index(name) {
+                arity(&a, 2, 2, name)?;
+                let f = F2S[i].1;
+                return bcast(&a[0], &a[1], &f);
+            }
+            Err(format!("unknown builtin '{name}'"))
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: BTreeMap<String, Value>) {}
