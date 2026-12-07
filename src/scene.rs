@@ -52,7 +52,7 @@ pub enum Callable {
     Slow(Value),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub xmin: f64,
     pub xmax: f64,

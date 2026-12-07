@@ -1,10 +1,17 @@
-//! Interactive graph window built on the from-scratch X11 client.
-//! Drag to pan, scroll to zoom at the cursor, arrow keys pan, +/- zoom,
-//! `r` resets the view, `q`/Esc quit.
+//! Interactive windows built on the from-scratch X11 client.
+//!
+//! * `run` shows just the graph (used by `gl run` and exported executables).
+//! * `run_editor` shows a code editor beside the graph with live preview.
+//!
+//! Graph controls: drag to pan, scroll to zoom at the cursor, arrows pan,
+//! +/- zoom, `r` resets the view.
+use crate::editor::{Editor, KeyResult};
 use crate::interp::Interp;
-use crate::render::{default_view, draw_canvas};
-use crate::scene::View;
+use crate::render::{default_view, draw_canvas, Canvas};
+use crate::scene::{Color, View};
 use crate::x11::{Event, Window};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -19,18 +26,27 @@ pub struct State {
     pub home: View,
     pub w: u32,
     pub h: u32,
+    /// Width of the editor pane on the left (0 when there is none).
+    pub pane_w: u32,
+    /// Whether plain `q`/Esc quit (disabled in the editor, where Ctrl+Q is used).
+    pub quit_keys: bool,
     drag: Option<(i16, i16, View)>,
 }
 
 impl State {
     pub fn new(view: View, w: u32, h: u32) -> Self {
-        State { view, home: view, w, h, drag: None }
+        State { view, home: view, w, h, pane_w: 0, quit_keys: true, drag: None }
+    }
+
+    /// Width in pixels of the graph area.
+    pub fn gw(&self) -> u32 {
+        self.w.saturating_sub(self.pane_w).max(1)
     }
 
     fn zoom_at(&mut self, cx: f64, cy: f64, f: f64) {
         let v = self.view;
         let (xr, yr) = (v.xmax - v.xmin, v.ymax - v.ymin);
-        let wx = v.xmin + cx / self.w as f64 * xr;
+        let wx = v.xmin + cx / self.gw() as f64 * xr;
         let wy = v.ymax - cy / self.h as f64 * yr;
         self.view = View {
             xmin: wx - (wx - v.xmin) * f,
@@ -47,17 +63,19 @@ impl State {
     }
 
     pub fn handle(&mut self, e: Event) -> Action {
+        let pane = self.pane_w as i16;
         match e {
             Event::Close => Action::Quit,
             Event::Expose => Action::Repaint,
             Event::Resize(nw, nh) => {
                 let (nw, nh) = (nw as u32, nh as u32);
-                if (nw == self.w && nh == self.h) || nw == 0 || nh == 0 {
+                if (nw == self.w && nh == self.h) || nw <= self.pane_w || nh == 0 {
                     return Action::None;
                 }
                 // keep the scale (pixels per unit) and the top-left corner
+                let new_gw = nw - self.pane_w;
                 let v = self.view;
-                let xr = (v.xmax - v.xmin) * nw as f64 / self.w as f64;
+                let xr = (v.xmax - v.xmin) * new_gw as f64 / self.gw() as f64;
                 let yr = (v.ymax - v.ymin) * nh as f64 / self.h as f64;
                 self.view = View { xmin: v.xmin, xmax: v.xmin + xr, ymin: v.ymax - yr, ymax: v.ymax };
                 self.w = nw;
@@ -69,7 +87,7 @@ impl State {
                 Action::None
             }
             Event::Button { button: b @ (4 | 5), x, y, press: true } => {
-                self.zoom_at(x as f64, y as f64, if b == 4 { 0.8 } else { 1.25 });
+                self.zoom_at((x - pane) as f64, y as f64, if b == 4 { 0.8 } else { 1.25 });
                 Action::Redraw
             }
             Event::Motion { x, y, state } => {
@@ -77,46 +95,48 @@ impl State {
                     self.drag = None;
                 }
                 if let Some((sx, sy, v0)) = self.drag {
-                    let dx = (x - sx) as f64 * (v0.xmax - v0.xmin) / self.w as f64;
+                    let dx = (x - sx) as f64 * (v0.xmax - v0.xmin) / self.gw() as f64;
                     let dy = (y - sy) as f64 * (v0.ymax - v0.ymin) / self.h as f64;
                     self.view = View { xmin: v0.xmin - dx, xmax: v0.xmax - dx, ymin: v0.ymin + dy, ymax: v0.ymax + dy };
                     return Action::Redraw;
                 }
                 Action::None
             }
-            Event::Key { sym, pressed: true } => match sym {
-                0x71 | 0xff1b => Action::Quit,
-                0x72 => {
-                    self.view = self.home;
-                    // home was defined for the initial size; refit to the current one
-                    Action::Redraw
+            Event::Key { sym, pressed: true, .. } => {
+                let (cx, cy) = (self.gw() as f64 / 2.0, self.h as f64 / 2.0);
+                match sym {
+                    0x71 | 0xff1b if self.quit_keys => Action::Quit,
+                    0x72 => {
+                        self.view = self.home;
+                        Action::Redraw
+                    }
+                    0x2b | 0x3d => {
+                        self.zoom_at(cx, cy, 0.8);
+                        Action::Redraw
+                    }
+                    0x2d => {
+                        self.zoom_at(cx, cy, 1.25);
+                        Action::Redraw
+                    }
+                    0xff51 => {
+                        self.pan_frac(-0.1, 0.0);
+                        Action::Redraw
+                    }
+                    0xff53 => {
+                        self.pan_frac(0.1, 0.0);
+                        Action::Redraw
+                    }
+                    0xff52 => {
+                        self.pan_frac(0.0, 0.1);
+                        Action::Redraw
+                    }
+                    0xff54 => {
+                        self.pan_frac(0.0, -0.1);
+                        Action::Redraw
+                    }
+                    _ => Action::None,
                 }
-                0x2b | 0x3d => {
-                    self.zoom_at(self.w as f64 / 2.0, self.h as f64 / 2.0, 0.8);
-                    Action::Redraw
-                }
-                0x2d => {
-                    self.zoom_at(self.w as f64 / 2.0, self.h as f64 / 2.0, 1.25);
-                    Action::Redraw
-                }
-                0xff51 => {
-                    self.pan_frac(-0.1, 0.0);
-                    Action::Redraw
-                }
-                0xff53 => {
-                    self.pan_frac(0.1, 0.0);
-                    Action::Redraw
-                }
-                0xff52 => {
-                    self.pan_frac(0.0, 0.1);
-                    Action::Redraw
-                }
-                0xff54 => {
-                    self.pan_frac(0.0, -0.1);
-                    Action::Redraw
-                }
-                _ => Action::None,
-            },
+            }
             _ => Action::None,
         }
     }
@@ -159,12 +179,263 @@ pub fn run(it: &mut Interp) -> Result<(), String> {
     }
 }
 
+// ------------------------------------------------------------------------
+// Editor + live preview
+// ------------------------------------------------------------------------
+
+pub const PANE_W: u32 = 440;
+const ERR: Color = Color(180, 30, 30);
+const OUT: Color = Color(60, 60, 60);
+const NOTE: Color = Color(30, 90, 160);
+
+#[derive(PartialEq, Clone, Copy)]
+enum Focus {
+    Editor,
+    Graph,
+}
+
+/// Run `src`. `live` runs are sandboxed (no file writes) and time-limited.
+fn execute(src: &str, live: bool) -> (Result<Interp, String>, String) {
+    let mut it = Interp::new();
+    it.capture = Some(String::new());
+    it.allow_side_effects = !live;
+    it.deadline = if live { Some(Instant::now() + Duration::from_secs(1)) } else { None };
+    let r = it.run(src);
+    let out = it.capture.take().unwrap_or_default();
+    it.deadline = None;
+    match r {
+        Ok(()) => (Ok(it), out),
+        Err(e) => (Err(e), out),
+    }
+}
+
+/// All editor-window logic, independent of X so it can be tested directly.
+pub struct Session {
+    pub st: State,
+    pub ed: Editor,
+    pub cur: Interp,
+    focus: Focus,
+    path: Option<PathBuf>,
+    error: Option<String>,
+    output: String,
+    note: Option<String>,
+    last_prog_view: Option<View>,
+    graph: Option<Canvas>,
+    live_sandbox: bool,
+    run_pending: Option<bool>, // Some(live)
+    need_graph: bool,
+    repaint: bool,
+}
+
+impl Session {
+    pub fn new(path: Option<PathBuf>, text: String) -> Session {
+        let ed = Editor::new(&text);
+        let mut s = Session {
+            st: State::new(View { xmin: -10.0, xmax: 10.0, ymin: -6.0, ymax: 6.0 }, PANE_W + 900, 600),
+            ed,
+            cur: Interp::new(),
+            focus: Focus::Editor,
+            path,
+            error: None,
+            output: String::new(),
+            note: None,
+            last_prog_view: None,
+            graph: None,
+            live_sandbox: true,
+            run_pending: None,
+            need_graph: true,
+            repaint: true,
+        };
+        s.st.pane_w = PANE_W;
+        s.st.quit_keys = false;
+        s.run_now(true);
+        // size the window from the program's size() the first time
+        let (gw, gh) = (s.cur.scene.width, s.cur.scene.height);
+        s.st.w = PANE_W + gw;
+        s.st.h = gh.max(400);
+        let v = default_view(&crate::scene::Scene { width: gw, height: s.st.h, ..Default::default() });
+        s.st.view = s.cur.scene.view.unwrap_or(v);
+        s.st.home = s.st.view;
+        s
+    }
+
+    fn run_now(&mut self, live: bool) {
+        let (res, out) = execute(&self.ed.text(), live);
+        self.live_sandbox = live;
+        match res {
+            Ok(it) => {
+                self.error = None;
+                match it.scene.view {
+                    Some(v) if self.last_prog_view != Some(v) => {
+                        self.st.view = v;
+                        self.st.home = v;
+                        self.last_prog_view = Some(v);
+                    }
+                    None => self.last_prog_view = None,
+                    _ => {}
+                }
+                self.cur = it; // keep the last good program on screen while typing breaks things
+            }
+            Err(e) => self.error = Some(e),
+        }
+        self.output = out;
+        self.need_graph = true;
+        self.repaint = true;
+    }
+
+    fn save(&mut self) {
+        let p = self.path.get_or_insert_with(|| PathBuf::from("untitled.gl")).clone();
+        self.note = Some(match std::fs::write(&p, self.ed.text()) {
+            Ok(()) => format!("saved {}", p.display()),
+            Err(e) => format!("could not save {}: {e}", p.display()),
+        });
+        self.repaint = true;
+    }
+
+    /// Feed one window event. Returns true when the window should close.
+    pub fn on_event(&mut self, e: Event) -> bool {
+        let pane = self.st.pane_w as i32;
+        match &e {
+            Event::Key { sym, pressed: true, state } => {
+                let ctrl = state & 4 != 0;
+                match *sym {
+                    0x73 | 0x53 if ctrl => {
+                        self.save();
+                        return false;
+                    }
+                    0x71 | 0x51 if ctrl => return true,
+                    0xffc2 => {
+                        self.run_pending = Some(false);
+                        return false;
+                    }
+                    0xff0d | 0xff8d if ctrl => {
+                        self.run_pending = Some(false);
+                        return false;
+                    }
+                    _ => {}
+                }
+                if self.focus == Focus::Editor && !ctrl {
+                    match self.ed.handle_key(*sym) {
+                        KeyResult::Edited => {
+                            self.note = None;
+                            self.run_pending = Some(true);
+                            self.repaint = true;
+                        }
+                        KeyResult::Moved => self.repaint = true,
+                        KeyResult::None => {}
+                    }
+                    return false;
+                }
+            }
+            Event::Button { button, x, y, press } if (*x as i32) < pane => {
+                if *press {
+                    self.focus = Focus::Editor;
+                    match button {
+                        1 => self.ed.click(*x as i64, *y as i64),
+                        4 => self.ed.scroll(-3),
+                        5 => self.ed.scroll(3),
+                        _ => {}
+                    }
+                    self.repaint = true;
+                }
+                return false;
+            }
+            Event::Button { button: 1, press: true, .. } => {
+                self.focus = Focus::Graph;
+                self.repaint = true;
+            }
+            _ => {}
+        }
+        match self.st.handle(e) {
+            Action::Quit => return true,
+            Action::Redraw => self.need_graph = true,
+            Action::Repaint => self.repaint = true,
+            Action::None => {}
+        }
+        false
+    }
+
+    /// Do pending work (re-run, re-tessellate). Returns true when a new frame must be painted.
+    pub fn update(&mut self) -> bool {
+        if let Some(live) = self.run_pending.take() {
+            self.run_now(live);
+        }
+        if self.need_graph || self.graph.is_none() {
+            // slow user functions must not freeze the window
+            self.cur.deadline = Some(Instant::now() + Duration::from_secs(2));
+            self.graph = Some(draw_canvas(&mut self.cur, self.st.view, self.st.gw(), self.st.h));
+            self.cur.deadline = None;
+            if let Some(e) = self.cur.callback_err.take() {
+                self.error.get_or_insert(format!("while plotting: {e}"));
+            }
+            self.need_graph = false;
+            self.repaint = true;
+        }
+        std::mem::take(&mut self.repaint)
+    }
+
+    /// Compose the full BGRA frame (editor pane + graph).
+    pub fn frame(&mut self) -> Vec<u8> {
+        self.ed.ensure_visible(self.st.pane_w as usize, self.st.h as usize);
+        let mut cv = Canvas::new(self.st.w as usize, self.st.h as usize);
+        if let Some(g) = &self.graph {
+            cv.blit(g, self.st.pane_w as usize);
+        }
+        let (status, color) = if let Some(n) = &self.note {
+            (n.clone(), NOTE)
+        } else if let Some(e) = &self.error {
+            (e.clone(), ERR)
+        } else if self.output.is_empty() {
+            let hint = if self.live_sandbox {
+                "Live preview. Ctrl+Enter runs for real (file writes), Ctrl+S saves, Ctrl+Q quits."
+            } else {
+                "Ran for real. Ctrl+S saves, Ctrl+Q quits."
+            };
+            (hint.to_string(), Color(130, 130, 130))
+        } else {
+            (self.output.clone(), OUT)
+        };
+        self.ed.draw(&mut cv, self.st.pane_w as usize, self.st.h as usize, self.focus == Focus::Editor, &status, color);
+        cv.to_bgra()
+    }
+}
+
+/// Open the editor window for `path` (or an unsaved scratch buffer).
+pub fn run_editor(path: Option<PathBuf>, text: String) -> Result<(), String> {
+    let mut s = Session::new(path.clone(), text);
+    let title = match &path {
+        Some(p) => format!("GraphLang - {}", p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()),
+        None => "GraphLang".to_string(),
+    };
+    let mut win = Window::open(&title, s.st.w as u16, s.st.h as u16)?;
+    loop {
+        if s.update() {
+            let f = s.frame();
+            win.put_image(s.st.w, s.st.h, &f)?;
+        }
+        let first = win.next_event(true)?.ok_or("window closed")?;
+        let mut evs = vec![first];
+        while let Some(e) = win.next_event(false)? {
+            evs.push(e);
+        }
+        for e in evs {
+            if s.on_event(e) {
+                return Ok(());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn st() -> State {
         State::new(View { xmin: -10.0, xmax: 10.0, ymin: -5.0, ymax: 5.0 }, 800, 400)
+    }
+
+    fn key(sym: u32) -> Event {
+        Event::Key { sym, pressed: true, state: 0 }
     }
 
     #[test]
@@ -183,9 +454,8 @@ mod tests {
         let mut s = st();
         s.handle(Event::Button { button: 1, x: 100, y: 100, press: true });
         assert_eq!(s.handle(Event::Motion { x: 180, y: 120, state: 0x100 }), Action::Redraw);
-        // 80 px right = 2 units left; 20 px down = 0.5 units up
         assert!((s.view.xmin - -12.0).abs() < 1e-9 && (s.view.ymax - 5.5).abs() < 1e-9);
-        s.handle(Event::Key { sym: 0x72, pressed: true });
+        s.handle(key(0x72));
         assert_eq!(s.view.xmin, -10.0);
     }
 
@@ -194,8 +464,83 @@ mod tests {
         let mut s = st();
         s.handle(Event::Resize(1600, 400));
         assert!((s.view.xmax - s.view.xmin - 40.0).abs() < 1e-9 && s.view.xmin == -10.0);
-        assert_eq!(s.handle(Event::Key { sym: 0x71, pressed: true }), Action::Quit);
+        assert_eq!(s.handle(key(0x71)), Action::Quit);
         assert_eq!(s.handle(Event::Close), Action::Quit);
+    }
+
+    #[test]
+    fn pane_offsets_graph_coordinates() {
+        let mut s = State::new(View { xmin: -10.0, xmax: 10.0, ymin: -5.0, ymax: 5.0 }, 1000, 400);
+        s.pane_w = 200; // graph is 800 wide
+        // zooming at the graph's left edge (window x = 200) keeps xmin fixed
+        s.handle(Event::Button { button: 4, x: 200, y: 200, press: true });
+        assert!((s.view.xmin - -10.0).abs() < 1e-9);
+        s.quit_keys = false;
+        assert_eq!(s.handle(key(0x71)), Action::None);
+    }
+
+    fn type_text(s: &mut Session, text: &str) {
+        for ch in text.chars() {
+            let sym = if ch == '\n' { 0xff0d } else { ch as u32 };
+            s.on_event(Event::Key { sym, pressed: true, state: 0 });
+        }
+    }
+
+    #[test]
+    fn typing_live_updates_the_graph_and_keeps_last_good_on_error() {
+        let mut s = Session::new(None, String::new());
+        assert!(s.cur.scene.items.is_empty());
+        type_text(&mut s, "plot x^2;");
+        assert!(s.update());
+        assert_eq!(s.cur.scene.items.len(), 1);
+        assert!(s.error.is_none());
+        // break the program: error is shown, but the previous plot stays
+        type_text(&mut s, " plot (");
+        s.update();
+        assert!(s.error.is_some());
+        assert_eq!(s.cur.scene.items.len(), 1);
+        assert!(!s.frame().is_empty());
+    }
+
+    #[test]
+    fn live_runs_cannot_write_files_but_ctrl_enter_can() {
+        let path = std::env::temp_dir().join("graphlang_session_test.txt");
+        let _ = std::fs::remove_file(&path);
+        let src = format!("write_file(\"{}\", \"hi\"); print(1);", path.display());
+        let mut s = Session::new(None, src);
+        assert!(s.error.as_ref().unwrap().contains("Ctrl+Enter"));
+        assert!(!path.exists());
+        s.on_event(Event::Key { sym: 0xff0d, pressed: true, state: 4 });
+        s.update();
+        assert!(s.error.is_none());
+        assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_writes_the_buffer_and_infinite_loops_do_not_hang() {
+        let path = std::env::temp_dir().join("graphlang_session_save.gl");
+        let mut s = Session::new(Some(path.clone()), "plot sin(x);".into());
+        s.on_event(Event::Key { sym: 0x73, pressed: true, state: 4 });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "plot sin(x);");
+        let _ = std::fs::remove_file(&path);
+        let t = Instant::now();
+        let s2 = Session::new(None, "while true { }".into());
+        assert!(s2.error.as_ref().unwrap().contains("time limit"));
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn clicks_route_to_editor_or_graph() {
+        let mut s = Session::new(None, "plot x;\nplot -x;".into());
+        s.on_event(Event::Button { button: 1, x: PANE_W as i16 + 50, y: 50, press: true });
+        assert!(s.focus == Focus::Graph);
+        // typing in graph focus does not edit text
+        s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 0 });
+        assert_eq!(s.ed.text(), "plot x;\nplot -x;");
+        s.on_event(Event::Button { button: 1, x: 100, y: 20, press: true });
+        assert!(s.focus == Focus::Editor);
+        assert_eq!(s.ed.cy, 1);
     }
 
     /// Needs an X server; skipped silently otherwise. Run with `xvfb-run -a cargo test`.
@@ -211,14 +556,25 @@ mod tests {
         w.send_to_self(ev).unwrap();
         let mut got = None;
         for _ in 0..50 {
-            match w.next_event(true).unwrap() {
-                Some(e @ Event::Button { .. }) => {
-                    got = Some(e);
-                    break;
-                }
-                _ => {}
+            if let Some(e @ Event::Button { .. }) = w.next_event(true).unwrap() {
+                got = Some(e);
+                break;
             }
         }
         assert_eq!(got, Some(Event::Button { button: 4, x: 12, y: 34, press: true }));
+    }
+
+    /// Writes /tmp/graphlang_editor_frame.png so the rendered editor can be inspected.
+    #[test]
+    fn render_editor_frame_to_png() {
+        let src = "title(\"Demo\");\nlet a = 2;\n// type here, the graph updates live\nplot a*sin(x), \"red\";\nplot cos(x) / (1 + x^2);\nfn sq(n) {\n    return n * n;\n}\nprint(sq(7));\nimplicit(|x, y| x^2 + y^2 - 25, \"green\");\nview(-8, 8, -5, 5);";
+        let mut s = Session::new(None, src.into());
+        s.ed.cy = 3;
+        s.ed.cx = 12;
+        s.update();
+        let bgra = s.frame();
+        let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        let png = crate::render::encode_png(s.st.w as usize, s.st.h as usize, &rgb);
+        std::fs::write(std::env::temp_dir().join("graphlang_editor_frame.png"), png).unwrap();
     }
 }

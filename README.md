@@ -15,7 +15,7 @@ A Desmos-inspired programming language where graphing is built in. Write real pr
 | `gl build file.gl -o app` standalone executable: bundles the program into a copy of the runtime; running it opens a graph-only window | working |
 | WGSL transpiler for the fast path (`Program::to_wgsl`) | working, tested; not yet wired to a GPU |
 | Interactive window, written from scratch (raw X11 protocol over the socket, zero crates): drag to pan, scroll/+/- to zoom, arrows, `r` reset, `q`/Esc quit, resize, tick labels | working on X11 / XWayland (tested on a real X server) |
-| Code editor pane inside the window | not built yet |
+| Code editor pane with live preview (`gl edit file.gl`): typing re-runs the program and updates the graph; syntax colours, line numbers, auto-indent, errors and `print` output shown below the code | working |
 | Native Wayland backend | not built yet (Ubuntu's Wayland session runs the X11 window through XWayland) |
 | GPU evaluation | **not built yet** (rendering is CPU, multithreaded) |
 
@@ -23,6 +23,7 @@ A Desmos-inspired programming language where graphing is built in. Write real pr
 
 ```sh
 cargo build --release
+./target/release/gl edit examples/basic.gl            # editor + live graph
 ./target/release/gl run examples/basic.gl             # opens the interactive window
 ./target/release/gl run examples/basic.gl --png out.png
 ./target/release/gl build examples/basic.gl -o mygraph   # standalone executable
@@ -55,10 +56,25 @@ write_file("fib.txt", join(table, "\n"));
 - Plot lambdas capture the *current* numeric value of outer variables at the time `plot` runs.
 - Functions that use loops, lists or other non-math features still plot, through the slower interpreter path.
 
+## The editor (`gl edit [file.gl]`)
+
+| Key | Action |
+|---|---|
+| typing, Enter, Backspace, Delete, Tab, arrows, Home/End, PgUp/PgDn | edit text (Enter auto-indents, `}` dedents) |
+| click in the code pane | place cursor; mouse wheel scrolls the code |
+| click in the graph, then drag / scroll / `+` `-` / arrows / `r` | pan, zoom, reset the view |
+| Ctrl+Enter or F5 | run the program for real |
+| Ctrl+S | save |
+| Ctrl+Q or closing the window | quit (no unsaved-changes prompt yet) |
+
+While you type, the program re-runs in a **safe preview**: `write_file`, `append_file`, `remove_file`, `input` and `exit` are refused and each run has a 1 second limit, so a half-typed `while true {}` cannot freeze the window or touch your files. Ctrl+Enter runs without those limits. If a keystroke breaks the program, the error is shown and the last working graph stays on screen.
+
+Not in the editor yet: selection, copy/paste (needs X11 selections), undo/redo, find.
+
 ## Roadmap
 
 1. GPU path: Vulkan/OpenGL context without external crates is a large job; feed `Program::to_wgsl` into a shader and fall back to the CPU path when no GPU is present.
-2. Native Wayland backend, code pane inside the window.
+2. Native Wayland backend; editor selection, clipboard and undo.
 3. Sliders, tables, regression, letters in the built-in font (only digits are drawn on axes today).
 
 ## Testing the window

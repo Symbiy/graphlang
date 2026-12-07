@@ -152,8 +152,19 @@ fn sort_key_cmp(a: &Value, b: &Value) -> Res<std::cmp::Ordering> {
     }
 }
 
+fn side_effect(it: &Interp, name: &str) -> Res<()> {
+    if it.allow_side_effects {
+        Ok(())
+    } else {
+        Err(format!("{name} is disabled in the live preview: press Ctrl+Enter to run the program for real"))
+    }
+}
+
 pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
     use Value::*;
+    if matches!(name, "write_file" | "append_file" | "remove_file" | "input" | "exit") {
+        side_effect(it, name)?;
+    }
     match name {
         "print" => {
             let s: Vec<String> = a.iter().map(|v| v.display()).collect();
@@ -455,6 +466,7 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
             it.rng = x;
             Ok(Num((x >> 11) as f64 / (1u64 << 53) as f64))
         }
+        "exit" if it.capture.is_some() => Err("exit() is ignored while running inside the editor".into()),
         "exit" => std::process::exit(if a.is_empty() { 0 } else { num(&a, 0, name)? as i32 }),
         "type" => {
             arity(&a, 1, 1, name)?;

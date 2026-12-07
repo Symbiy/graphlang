@@ -294,6 +294,42 @@ const GLYPHS: [(char, [u8; 7]); 12] = [
     ('.', [0, 0, 0, 0, 0, 0b01100, 0b01100]),
 ];
 
+impl Canvas {
+    pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, c: Color) {
+        for yy in y.max(0)..(y + h).min(self.h as i64) {
+            for xx in x.max(0)..(x + w).min(self.w as i64) {
+                self.blend(xx as usize, yy as usize, c, 1.0);
+            }
+        }
+    }
+    /// Copy `src` into this canvas with its left edge at column `dx`.
+    pub fn blit(&mut self, src: &Canvas, dx: usize) {
+        for y in 0..src.h.min(self.h) {
+            let n = src.w.min(self.w.saturating_sub(dx));
+            let (d, s) = ((y * self.w + dx) * 3, y * src.w * 3);
+            self.px[d..d + n * 3].copy_from_slice(&src.px[s..s + n * 3]);
+        }
+    }
+    /// Draw one ASCII glyph from the 7x14 font, clipped to `clip` = (x0, y0, x1, y1).
+    pub fn glyph(&mut self, x: i64, y: i64, ch: char, c: Color, clip: (i64, i64, i64, i64)) {
+        use crate::font::{FONT, FONT_H, FONT_W};
+        let code = ch as usize;
+        if !(32..=126).contains(&code) {
+            return;
+        }
+        for (ry, bits) in FONT[code - 32].iter().enumerate().take(FONT_H) {
+            for rx in 0..FONT_W {
+                if bits >> (FONT_W - 1 - rx) & 1 == 1 {
+                    let (px, py) = (x + rx as i64, y + ry as i64);
+                    if px >= clip.0 && py >= clip.1 && px < clip.2 && py < clip.3 && px < self.w as i64 && py < self.h as i64 && px >= 0 && py >= 0 {
+                        self.blend(px as usize, py as usize, c, 1.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub const TEXT_W: usize = 6;
 pub const TEXT_H: usize = 7;
 

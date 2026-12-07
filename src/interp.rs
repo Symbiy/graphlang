@@ -230,6 +230,10 @@ pub struct Interp {
     pub capture: Option<String>,
     pub rng: u64,
     pub callback_err: Option<String>,
+    /// When false (live editor preview) file writes/removal, input() and exit() are refused.
+    pub allow_side_effects: bool,
+    /// Optional wall-clock limit, checked in loops and calls (live preview must never hang the UI).
+    pub deadline: Option<std::time::Instant>,
     depth: usize,
 }
 
@@ -250,7 +254,16 @@ impl Interp {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(88172645463325252);
-        Interp { globals: g, scene: Scene::default(), capture: None, rng: seed | 1, callback_err: None, depth: 0 }
+        Interp { globals: g, scene: Scene::default(), capture: None, rng: seed | 1, callback_err: None, allow_side_effects: true, deadline: None, depth: 0 }
+    }
+
+    pub fn check_deadline(&self) -> Res<()> {
+        match self.deadline {
+            Some(d) if std::time::Instant::now() > d => {
+                Err("time limit exceeded in live preview (press Ctrl+Enter to run without a limit)".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn out(&mut self, s: &str) {
@@ -311,6 +324,7 @@ impl Interp {
                         args.len()
                     ));
                 }
+                self.check_deadline()?;
                 if self.depth >= MAX_DEPTH {
                     return Err("stack overflow (recursion too deep)".into());
                 }
@@ -343,6 +357,7 @@ impl Interp {
     }
 
     fn loop_body(&mut self, body: &[Stmt], env: &EnvRef, var: &str, val: Value) -> Res<Option<Flow>> {
+        self.check_deadline()?;
         let e = Env::new(Some(env.clone()));
         e.define(var, val);
         match self.exec_block(body, &e)? {
@@ -404,6 +419,7 @@ impl Interp {
             }
             Stmt::While(c, b) => {
                 while self.eval(c, env)?.truthy() {
+                    self.check_deadline()?;
                     let e = Env::new(Some(env.clone()));
                     match self.exec_block(b, &e)? {
                         Flow::Break => break,
@@ -644,5 +660,30 @@ mod tests {
             .map(|i| matches!(i, crate::scene::Item::Func { f: crate::scene::Callable::Fast(_), .. }))
             .collect();
         assert_eq!(kinds, vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn live_preview_guards() {
+        let mut it = Interp::new();
+        it.capture = Some(String::new());
+        it.allow_side_effects = false;
+        let e = it.run("write_file(\"/tmp/should_not_exist_gl.txt\", \"x\");").unwrap_err();
+        assert!(e.contains("Ctrl+Enter"));
+        assert!(!std::path::Path::new("/tmp/should_not_exist_gl.txt").exists());
+        let mut it = Interp::new();
+        it.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        let e = it.run("while true { }").unwrap_err();
+        assert!(e.contains("time limit"));
+        // deep recursion needs the big stack the real binary uses
+        std::thread::Builder::new()
+            .stack_size(512 * 1024 * 1024)
+            .spawn(|| {
+                let mut it = Interp::new();
+                it.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+                assert!(it.run("fn f(n) { return f(n + 1); } f(0);").is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

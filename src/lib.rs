@@ -1,7 +1,9 @@
 //! GraphLang: a Desmos-inspired graphing programming language.
 pub mod ast;
 pub mod builtins;
+pub mod editor;
 pub mod fast;
+pub mod font;
 pub mod interp;
 pub mod lexer;
 pub mod pack;

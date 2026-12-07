@@ -14,7 +14,7 @@ use std::os::unix::net::UnixStream;
 pub enum Event {
     Expose,
     Resize(u16, u16),
-    Key { sym: u32, pressed: bool },
+    Key { sym: u32, pressed: bool, state: u16 },
     Button { button: u8, x: i16, y: i16, press: bool },
     Motion { x: i16, y: i16, state: u16 },
     Close,
@@ -347,17 +347,32 @@ impl Window {
         Ok(())
     }
 
-    fn keysym(&self, keycode: u8) -> u32 {
+    /// Keysym for `keycode` honouring Shift (state bit 0) and Caps Lock (bit 1).
+    fn keysym(&self, keycode: u8, state: u16) -> u32 {
         if self.per_key == 0 || keycode < self.min_kc {
             return 0;
         }
-        self.keysyms.get((keycode - self.min_kc) as usize * self.per_key).copied().unwrap_or(0)
+        let base = (keycode - self.min_kc) as usize * self.per_key;
+        let col = |i: usize| if i < self.per_key { self.keysyms.get(base + i).copied().unwrap_or(0) } else { 0 };
+        let (shift, caps) = (state & 1 != 0, state & 2 != 0);
+        let mut s = if shift && col(1) != 0 { col(1) } else { col(0) };
+        if caps {
+            if (0x61..=0x7a).contains(&s) {
+                s -= 0x20;
+            } else if (0x41..=0x5a).contains(&s) {
+                s += 0x20;
+            }
+        }
+        s
     }
 
     fn parse_event(&self, p: &[u8]) -> Option<Event> {
         let ty = p[0] & 0x7f;
         Some(match ty {
-            2 | 3 => Event::Key { sym: self.keysym(p[1]), pressed: ty == 2 },
+            2 | 3 => {
+                let state = g16(p, 28);
+                Event::Key { sym: self.keysym(p[1], state), pressed: ty == 2, state }
+            }
             4 | 5 => Event::Button { button: p[1], x: g16(p, 24) as i16, y: g16(p, 26) as i16, press: ty == 4 },
             6 => Event::Motion { x: g16(p, 24) as i16, y: g16(p, 26) as i16, state: g16(p, 28) },
             12 => Event::Expose,

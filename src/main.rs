@@ -6,6 +6,7 @@ const HELP: &str = "GraphLang - a graphing programming language
 
 USAGE:
   gl run <file.gl> [--svg out.svg] [--png out.png] [--size WxH] [--no-window]
+  gl edit [file.gl]                  editor + live graph window (Ctrl+Enter run, Ctrl+S save, Ctrl+Q quit)
   gl build <file.gl> -o <output>     make a standalone executable
   gl repl                            interactive prompt
   gl --help";
@@ -75,6 +76,22 @@ fn real_main() -> Result<(), String> {
             pack::build(&src, std::path::Path::new(&out)).map_err(|e| e.to_string())?;
             eprintln!("built {out}");
             Ok(())
+        }
+        Some("edit") => {
+            #[cfg(unix)]
+            {
+                let path = args.get(1).map(PathBuf::from);
+                let text = match &path {
+                    Some(p) if p.exists() => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+                    _ => "title(\"My graph\");\nplot sin(x), \"red\";\n".to_string(),
+                };
+                if !graphlang::x11::Window::display_available() {
+                    return Err("gl edit needs a display (DISPLAY is not set)".into());
+                }
+                return graphlang::gui::run_editor(path, text);
+            }
+            #[cfg(not(unix))]
+            Err("gl edit is only available on Linux/Unix".into())
         }
         Some("repl") => {
             let mut it = Interp::new();
