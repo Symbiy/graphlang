@@ -225,6 +225,8 @@ pub struct Session {
     run_pending: Option<bool>, // Some(live)
     need_graph: bool,
     repaint: bool,
+    editor_drag: bool,
+    last_click: Option<(Instant, i16, i16)>,
 }
 
 impl Session {
@@ -245,6 +247,8 @@ impl Session {
             run_pending: None,
             need_graph: true,
             repaint: true,
+            editor_drag: false,
+            last_click: None,
         };
         s.st.pane_w = PANE_W;
         s.st.quit_keys = false;
@@ -304,6 +308,11 @@ impl Session {
                         return false;
                     }
                     0x71 | 0x51 if ctrl => return true,
+                    0x61 | 0x41 if ctrl && self.focus == Focus::Editor => {
+                        self.ed.select_all();
+                        self.repaint = true;
+                        return false;
+                    }
                     0xffc2 => {
                         self.run_pending = Some(false);
                         return false;
@@ -315,7 +324,7 @@ impl Session {
                     _ => {}
                 }
                 if self.focus == Focus::Editor && !ctrl {
-                    match self.ed.handle_key(*sym) {
+                    match self.ed.handle_key(*sym, state & 1 != 0) {
                         KeyResult::Edited => {
                             self.note = None;
                             self.run_pending = Some(true);
@@ -331,15 +340,40 @@ impl Session {
                 if *press {
                     self.focus = Focus::Editor;
                     match button {
-                        1 => self.ed.click(*x as i64, *y as i64),
+                        1 => {
+                            self.ed.click(*x as i64, *y as i64);
+                            let now = Instant::now();
+                            let double = matches!(self.last_click, Some((t, lx, ly))
+                                if now.duration_since(t) < Duration::from_millis(400) && (lx - *x).abs() <= 3 && (ly - *y).abs() <= 3);
+                            if double {
+                                self.ed.select_word();
+                                self.editor_drag = false;
+                                self.last_click = None;
+                            } else {
+                                self.editor_drag = true;
+                                self.last_click = Some((now, *x, *y));
+                            }
+                        }
                         4 => self.ed.scroll(-3),
                         5 => self.ed.scroll(3),
                         _ => {}
                     }
                     self.repaint = true;
+                } else if *button == 1 {
+                    self.editor_drag = false;
                 }
                 return false;
             }
+            Event::Motion { x, y, state } if self.editor_drag => {
+                if state & 0x100 == 0 {
+                    self.editor_drag = false;
+                } else {
+                    self.ed.drag_to(*x as i64, *y as i64, self.st.h as usize);
+                    self.repaint = true;
+                    return false;
+                }
+            }
+            Event::Button { button: 1, press: false, .. } => self.editor_drag = false,
             Event::Button { button: 1, press: true, .. } => {
                 self.focus = Focus::Graph;
                 self.repaint = true;
@@ -543,6 +577,30 @@ mod tests {
         assert_eq!(s.ed.cy, 1);
     }
 
+    #[test]
+    fn selection_via_mouse_and_keyboard_in_session() {
+        let mut s = Session::new(None, "plot x;\nplot -x;".into());
+        let g = s.ed.gutter_w() as i16 + 6;
+        // drag from column 5 on line 1 to column 2 on line 2
+        s.on_event(Event::Button { button: 1, x: g + 5 * 7, y: 3, press: true });
+        s.on_event(Event::Motion { x: g + 2 * 7, y: 20, state: 0x100 });
+        s.on_event(Event::Button { button: 1, x: g + 2 * 7, y: 20, press: false });
+        assert_eq!(s.ed.selected_text(), "x;\npl");
+        // typing replaces the selection and the live preview re-runs
+        type_text(&mut s, "Q");
+        s.update();
+        assert_eq!(s.ed.text(), "plot Qot -x;");
+        // Ctrl+A selects everything, Shift+Left extends from the cursor
+        s.on_event(Event::Key { sym: 0x61, pressed: true, state: 4 });
+        assert_eq!(s.ed.selected_text(), "plot Qot -x;");
+        // double-click selects a word
+        s.on_event(Event::Button { button: 1, x: g + 2 * 7, y: 3, press: true });
+        s.on_event(Event::Button { button: 1, x: g + 2 * 7, y: 3, press: false });
+        s.on_event(Event::Button { button: 1, x: g + 2 * 7, y: 3, press: true });
+        assert_eq!(s.ed.selected_text(), "plot");
+        assert!(!s.frame().is_empty());
+    }
+
     /// Needs an X server; skipped silently otherwise. Run with `xvfb-run -a cargo test`.
     #[test]
     fn x11_roundtrip() {
@@ -571,6 +629,8 @@ mod tests {
         let mut s = Session::new(None, src.into());
         s.ed.cy = 3;
         s.ed.cx = 12;
+        s.ed.anchor = Some((3, 5));
+        s.ed.handle_key(0xff54, true); // extend selection down one line
         s.update();
         let bgra = s.frame();
         let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();

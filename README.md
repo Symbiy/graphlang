@@ -62,6 +62,7 @@ write_file("fib.txt", join(table, "\n"));
 |---|---|
 | typing, Enter, Backspace, Delete, Tab, arrows, Home/End, PgUp/PgDn | edit text (Enter auto-indents, `}` dedents) |
 | click in the code pane | place cursor; mouse wheel scrolls the code |
+| click and drag; double-click a word; Shift+arrows/Home/End/PgUp/PgDn; Ctrl+A | select text (typing, Enter, Backspace or Delete replaces/removes it; plain Left/Right collapse it) |
 | click in the graph, then drag / scroll / `+` `-` / arrows / `r` | pan, zoom, reset the view |
 | Ctrl+Enter or F5 | run the program for real |
 | Ctrl+S | save |
@@ -69,12 +70,12 @@ write_file("fib.txt", join(table, "\n"));
 
 While you type, the program re-runs in a **safe preview**: `write_file`, `append_file`, `remove_file`, `input` and `exit` are refused and each run has a 1 second limit, so a half-typed `while true {}` cannot freeze the window or touch your files. Ctrl+Enter runs without those limits. If a keystroke breaks the program, the error is shown and the last working graph stays on screen.
 
-Not in the editor yet: selection, copy/paste (needs X11 selections), undo/redo, find.
+Not in the editor yet: copy/cut/paste (needs the X11 selection protocol), undo/redo, find.
 
 ## Roadmap
 
 1. GPU path: Vulkan/OpenGL context without external crates is a large job; feed `Program::to_wgsl` into a shader and fall back to the CPU path when no GPU is present.
-2. Native Wayland backend; editor selection, clipboard and undo.
+2. Native Wayland backend; editor clipboard (X11 selections) and undo.
 3. Sliders, tables, regression, letters in the built-in font (only digits are drawn on axes today).
 
 ## Testing the window

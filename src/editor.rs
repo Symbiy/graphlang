@@ -22,6 +22,8 @@ pub struct Editor {
     pub cy: usize,
     pub top: usize,
     pub left: usize,
+    /// Other end of the selection (row, col); the cursor is the moving end.
+    pub anchor: Option<(usize, usize)>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -34,7 +36,7 @@ impl Editor {
         if lines.is_empty() {
             lines.push(Vec::new());
         }
-        Editor { lines, cx: 0, cy: 0, top: 0, left: 0 }
+        Editor { lines, cx: 0, cy: 0, top: 0, left: 0, anchor: None }
     }
 
     pub fn text(&self) -> String {
@@ -74,7 +76,91 @@ impl Editor {
         self.cx = self.cx.min(self.lines[self.cy].len());
     }
 
+    /// Ordered selection ((row, col), (row, col)), or None when empty.
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let a = self.anchor?;
+        let b = (self.cy, self.cx);
+        if a == b {
+            None
+        } else if a < b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    pub fn selected_text(&self) -> String {
+        let Some((s, e)) = self.selection() else { return String::new() };
+        let mut out = String::new();
+        for r in s.0..=e.0 {
+            let line = &self.lines[r];
+            let from = if r == s.0 { s.1 } else { 0 };
+            let to = if r == e.0 { e.1 } else { line.len() };
+            out.extend(&line[from..to]);
+            if r != e.0 {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Remove the selected text (if any) and put the cursor where it was. Returns whether anything was removed.
+    pub fn delete_selection(&mut self) -> bool {
+        let sel = self.selection();
+        self.anchor = None;
+        let Some((s, e)) = sel else { return false };
+        if s.0 == e.0 {
+            self.lines[s.0].drain(s.1..e.1);
+        } else {
+            let tail = self.lines[e.0].split_off(e.1);
+            self.lines[s.0].truncate(s.1);
+            self.lines[s.0].extend(tail);
+            self.lines.drain(s.0 + 1..=e.0);
+        }
+        self.cy = s.0;
+        self.cx = s.1;
+        true
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Some((0, 0));
+        self.cy = self.lines.len() - 1;
+        self.cx = self.lines[self.cy].len();
+    }
+
+    /// Select the word (or single symbol) under the cursor.
+    pub fn select_word(&mut self) {
+        let line = &self.lines[self.cy];
+        if line.is_empty() {
+            return;
+        }
+        let i = self.cx.min(line.len() - 1);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let (mut a, mut b) = (i, i + 1);
+        if is_word(line[i]) {
+            while a > 0 && is_word(line[a - 1]) {
+                a -= 1;
+            }
+            while b < line.len() && is_word(line[b]) {
+                b += 1;
+            }
+        }
+        self.anchor = Some((self.cy, a));
+        self.cx = b;
+    }
+
+    fn begin_move(&mut self, shift: bool) {
+        if shift {
+            if self.anchor.is_none() {
+                self.anchor = Some((self.cy, self.cx));
+            }
+        } else {
+            self.anchor = None;
+        }
+    }
+
     pub fn insert(&mut self, c: char) {
+        self.delete_selection();
         // typing '}' on an otherwise blank, indented line dedents one level
         if c == '}' {
             let line = &mut self.lines[self.cy];
@@ -88,6 +174,7 @@ impl Editor {
     }
 
     pub fn newline(&mut self) {
+        self.delete_selection();
         let line = &self.lines[self.cy];
         let mut indent = line.iter().take_while(|c| **c == ' ').count().min(self.cx);
         let before: String = line[..self.cx].iter().collect();
@@ -103,6 +190,9 @@ impl Editor {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cx > 0 {
             self.cx -= 1;
             self.lines[self.cy].remove(self.cx);
@@ -115,6 +205,9 @@ impl Editor {
     }
 
     pub fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cx < self.lines[self.cy].len() {
             self.lines[self.cy].remove(self.cx);
         } else if self.cy + 1 < self.lines.len() {
@@ -135,16 +228,35 @@ impl Editor {
         self.top = (self.top as i64 + delta as i64).clamp(0, max) as usize;
     }
 
-    /// Place the cursor from pixel coordinates relative to the pane's top-left.
-    pub fn click(&mut self, x: i64, y: i64) {
+    fn pos_at(&self, x: i64, y: i64) -> (usize, usize) {
         let row = (y.max(0) as usize / LINE_H + self.top).min(self.lines.len() - 1);
         let col = ((x - self.gutter_w() as i64 - PAD as i64).max(0) as usize + FONT_W / 2) / FONT_W + self.left;
-        self.cy = row;
-        self.cx = col.min(self.lines[row].len());
+        (row, col.min(self.lines[row].len()))
     }
 
-    /// Handle a non-modified key by keysym. Printable ASCII inserts text.
-    pub fn handle_key(&mut self, sym: u32) -> KeyResult {
+    /// Mouse press: place the cursor and start a possible drag selection.
+    pub fn click(&mut self, x: i64, y: i64) {
+        let (r, c) = self.pos_at(x, y);
+        self.cy = r;
+        self.cx = c;
+        self.anchor = Some((r, c));
+    }
+
+    /// Mouse drag: extend the selection to the pointer, scrolling when it leaves the pane vertically.
+    pub fn drag_to(&mut self, x: i64, y: i64, pane_h: usize) {
+        if y < 0 {
+            self.scroll(-1);
+        } else if y >= (self.rows_visible(pane_h) * LINE_H) as i64 {
+            self.scroll(1);
+        }
+        let y = y.clamp(0, (self.rows_visible(pane_h) * LINE_H) as i64 - 1);
+        let (r, c) = self.pos_at(x, y);
+        self.cy = r;
+        self.cx = c;
+    }
+
+    /// Handle a key by keysym. Printable ASCII inserts text; Shift extends the selection on movement keys.
+    pub fn handle_key(&mut self, sym: u32, shift: bool) -> KeyResult {
         match sym {
             0x20..=0x7e => {
                 self.insert(sym as u8 as char);
@@ -166,7 +278,17 @@ impl Editor {
                 self.tab();
                 KeyResult::Edited
             }
+            0xff51 | 0xff53 if !shift && self.selection().is_some() => {
+                // plain Left/Right collapse the selection to its edge
+                let (s, e) = self.selection().unwrap();
+                let (r, c) = if sym == 0xff51 { s } else { e };
+                self.cy = r;
+                self.cx = c;
+                self.anchor = None;
+                KeyResult::Moved
+            }
             0xff51 => {
+                self.begin_move(shift);
                 if self.cx > 0 {
                     self.cx -= 1;
                 } else if self.cy > 0 {
@@ -176,6 +298,7 @@ impl Editor {
                 KeyResult::Moved
             }
             0xff53 => {
+                self.begin_move(shift);
                 if self.cx < self.lines[self.cy].len() {
                     self.cx += 1;
                 } else if self.cy + 1 < self.lines.len() {
@@ -185,6 +308,7 @@ impl Editor {
                 KeyResult::Moved
             }
             0xff52 => {
+                self.begin_move(shift);
                 if self.cy > 0 {
                     self.cy -= 1;
                     self.clamp_cx();
@@ -192,6 +316,7 @@ impl Editor {
                 KeyResult::Moved
             }
             0xff54 => {
+                self.begin_move(shift);
                 if self.cy + 1 < self.lines.len() {
                     self.cy += 1;
                     self.clamp_cx();
@@ -199,19 +324,23 @@ impl Editor {
                 KeyResult::Moved
             }
             0xff50 => {
+                self.begin_move(shift);
                 self.cx = 0;
                 KeyResult::Moved
             }
             0xff57 => {
+                self.begin_move(shift);
                 self.cx = self.lines[self.cy].len();
                 KeyResult::Moved
             }
             0xff55 => {
+                self.begin_move(shift);
                 self.cy = self.cy.saturating_sub(20);
                 self.clamp_cx();
                 KeyResult::Moved
             }
             0xff56 => {
+                self.begin_move(shift);
                 self.cy = (self.cy + 20).min(self.lines.len() - 1);
                 self.clamp_cx();
                 KeyResult::Moved
@@ -296,6 +425,20 @@ impl Editor {
             if focused && li == self.cy {
                 cv.fill_rect(gut as i64, (r * LINE_H) as i64, wi - gut as i64 - 1, LINE_H as i64, Color(236, 242, 252));
             }
+            if let Some((a, b)) = self.selection() {
+                if li >= a.0 && li <= b.0 {
+                    let line_len = self.lines[li].len();
+                    let from = if li == a.0 { a.1 } else { 0 };
+                    let to = if li == b.0 { b.1 } else { line_len + 1 }; // +1 shows the newline
+                    let (c0, c1) = (from.max(self.left), to.min(self.left + cols + 1));
+                    if c1 > c0 {
+                        let x0 = (gut + PAD + (c0 - self.left) * FONT_W) as i64;
+                        let x1 = (x0 + ((c1 - c0) * FONT_W) as i64).min(wi - 1);
+                        let col = if focused { Color(178, 205, 245) } else { Color(214, 222, 235) };
+                        cv.fill_rect(x0, (r * LINE_H) as i64, x1 - x0, LINE_H as i64, col);
+                    }
+                }
+            }
             let num = (li + 1).to_string();
             let nx = (gut - 8 - num.len() * FONT_W) as i64;
             let ncol = if li == self.cy { Color(60, 60, 60) } else { Color(160, 160, 160) };
@@ -347,9 +490,9 @@ mod tests {
         let mut e = Editor::new("");
         for ch in s.chars() {
             if ch == '\n' {
-                e.handle_key(0xff0d);
+                e.handle_key(0xff0d, false);
             } else {
-                e.handle_key(ch as u32);
+                e.handle_key(ch as u32, false);
             }
         }
         e
@@ -362,7 +505,7 @@ mod tests {
         e.backspace();
         e.backspace();
         assert_eq!(e.text(), "plot x^");
-        e.handle_key(0xff50);
+        e.handle_key(0xff50, false);
         e.delete();
         assert_eq!(e.text(), "lot x^");
     }
@@ -405,5 +548,55 @@ mod tests {
         assert_eq!(c[0], Color(0, 92, 197)); // keyword
         assert_eq!(c[8], Color(200, 100, 0)); // number
         assert_eq!(c[13], Color(130, 130, 130)); // comment
+    }
+
+    #[test]
+    fn shift_arrows_select_and_typing_replaces() {
+        let mut e = Editor::new("hello world");
+        for _ in 0..5 {
+            e.handle_key(0xff53, true);
+        }
+        assert_eq!(e.selected_text(), "hello");
+        e.handle_key('X' as u32, false);
+        assert_eq!(e.text(), "X world");
+        // plain Left collapses to the start edge
+        e.cx = 7;
+        e.anchor = Some((0, 2));
+        e.handle_key(0xff51, false);
+        assert_eq!((e.cx, e.anchor), (2, None));
+    }
+
+    #[test]
+    fn multiline_selection_delete_and_select_all() {
+        let mut e = Editor::new("abc\ndef\nghi");
+        e.cy = 0;
+        e.cx = 1;
+        e.anchor = Some((2, 2));
+        assert_eq!(e.selected_text(), "bc\ndef\ngh");
+        e.handle_key(0xff08, false);
+        assert_eq!(e.text(), "ai");
+        assert_eq!((e.cy, e.cx), (0, 1));
+        e.select_all();
+        assert_eq!(e.selected_text(), "ai");
+        e.handle_key(0xffff, false);
+        assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn mouse_drag_and_word_select() {
+        let mut e = Editor::new("let alpha_1 = 5;\nsecond line");
+        let g = e.gutter_w() as i64 + PAD as i64;
+        let ch = FONT_W as i64;
+        e.click(g + 4 * ch, 3);
+        e.drag_to(g + 9 * ch, 3, 400);
+        assert_eq!(e.selected_text(), "alpha");
+        e.drag_to(g + 3 * ch, LINE_H as i64 + 3, 400);
+        assert_eq!(e.selection().unwrap().1, (1, 3));
+        e.click(g + 6 * ch, 3);
+        e.select_word();
+        assert_eq!(e.selected_text(), "alpha_1");
+        // newline replaces a selection and keeps indentation rules
+        e.handle_key(0xff0d, false);
+        assert_eq!(e.text(), "let \n = 5;\nsecond line");
     }
 }
