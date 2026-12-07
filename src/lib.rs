@@ -29,4 +29,17 @@ pub mod gpu {
     pub fn info() -> String {
         "unavailable: not supported on this platform".into()
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn wave_init(_: usize, _: usize, _: &[f64], _: &[f64], _: &[f64], _: &[f64], _: f64, _: f64) -> Result<bool, String> {
+        Ok(false)
+    }
+    pub fn wave_step(_: usize) -> Result<(), String> {
+        Err("no GPU".into())
+    }
+    pub fn wave_get() -> Result<(Vec<f32>, Vec<f32>), String> {
+        Err("no GPU".into())
+    }
+    pub fn wave_density() -> Result<(Vec<f64>, usize, usize, f64), String> {
+        Err("no GPU".into())
+    }
 }

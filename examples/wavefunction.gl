@@ -1,23 +1,26 @@
-` 2D wavefunction, step 2: a box, a potential V(x, y) and a heat map of |psi|^2.
+` 2D wavefunction, step 3: the physics runs on the GPU (falls back to the CPU without one).
+  A box, a potential V(x, y) and a heat map of |psi|^2.
   Solves  i dpsi/dt = -1/2 (d2/dx2 + d2/dy2) psi + V psi   (hbar = m = 1)
   with the leapfrog (Visscher) scheme: psi = re + i*im, re and im live half a step apart,
   which keeps the total probability constant.
   Edit V(x, y) below to try other potentials. `
 
-let N = 61;                       // grid is N x N points
+let N = 201;                      // grid is N x N points (the CPU fallback needs N = 61 or less)
 let L = 10;                       // grid covers [-L, L] in x and y
 let B = 8;                        // the box is [-B, B]; outside it psi is held at 0 (hard walls)
 let dx = 2 * L / (N - 1);
-let dt = 0.02;                    // keep below 2 / (4/dx^2 + max V) for stability
-let sub = 3;                      // physics steps per drawn frame
+let Vmax = 6;                     // height of the wall below
+let dt = 0.8 * 2 / (4 / (dx * dx) + Vmax);   // 80% of the stability limit 2 / (4/dx^2 + max V)
+let sub = 15;                     // physics steps per drawn frame
 let t = 0;                        // physics time
 let gain = slider(0.3, 5, 1);     // brightness of the heat map
+let on_gpu = false;               // set below
 
 // ---- the potential: a double-slit wall (V = 6) at x = 2..2.6 with two slits ----
 fn Vf(x, y) {
     if x > 2 and x < 2.6 {
         if abs(y) > 1 and abs(y) < 2.2 { return 0; }
-        return 6;
+        return Vmax;
     }
     return 0;
 }
@@ -62,6 +65,10 @@ fn norm() {
 let s0 = 1 / sqrt(norm());        // total probability = 1
 for n in range(0, N * N) { re[n] = re[n] * s0; im[n] = im[n] * s0; }
 
+// Hand the grid to the GPU. wave_init returns false when there is no usable GPU.
+on_gpu = wave_init(re, im, V, wall, N, dx, dt);
+if on_gpu == false { print("no GPU: running on the CPU, use N = 61 for a usable speed"); }
+
 fn lap(a, n) {                    // 5-point Laplacian
     return (a[n - N] + a[n + N] + a[n - 1] + a[n + 1] - 4 * a[n]) / (dx * dx);
 }
@@ -95,12 +102,27 @@ fn show() {
 }
 
 fn step(dt_real) {
-    for s in range(0, sub) { evolve(); t += dt; }
-    show();
-    hud(10, 10, "t = " + format("{.2}", t) + "   total probability = " + format("{.4}", norm()), 14);
+    let p = 0;
+    let who = "CPU";
+    if on_gpu {
+        who = "GPU";
+        wave_step(sub);                                               // sub leapfrog steps on the GPU
+        wave_image(-ext, -ext, ext, ext, "inferno", 0, peak / gain);  // heat map of |psi|^2
+        p = wave_norm();
+        image_flat(Vshow, N, -ext, -ext, ext, ext, "gray", 0, 8, 0.55, false);
+        polygon([[-B, -B], [B, -B], [B, B], [-B, B]], "white", 0, 2);
+    } else {
+        evolve();
+        show();
+        p = norm();
+    }
+    let did = 1;
+    if on_gpu { did = sub; }
+    t += did * dt;
+    hud(10, 10, "t = " + format("{.2}", t) + "   total probability = " + format("{.4}", p) + "   " + who, 14);
 }
 
-title("2D wavefunction - step 2");
+title("2D wavefunction - step 3 (GPU)");
 background("#05050a");
 grid("none");
 view(-16.5, 16.5, -11, 11);        // 3:2, like the default window, so the box is not stretched

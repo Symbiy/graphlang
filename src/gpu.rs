@@ -160,6 +160,7 @@ struct Gpu {
     programs: HashMap<String, Option<u32>>,
     jobs: usize,
     paint: Option<PaintRes>,
+    wave: Option<WaveRes>,
 }
 
 impl Gpu {
@@ -246,7 +247,7 @@ impl Gpu {
             let (mut fbo, mut tex) = (0, 0);
             (gl.gen_framebuffers)(1, &mut fbo);
             (gl.gen_textures)(1, &mut tex);
-            return Ok(Gpu { gl, renderer, max_size: max.max(0) as usize, vao, fbo, tex, tex_size: (0, 0), programs: HashMap::new(), jobs: 0, paint: None });
+            return Ok(Gpu { gl, renderer, max_size: max.max(0) as usize, vao, fbo, tex, tex_size: (0, 0), programs: HashMap::new(), jobs: 0, paint: None, wave: None });
         }
         Err(last_err)
     }
@@ -737,6 +738,194 @@ impl Gpu {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Wave solver: the 2D time-dependent Schroedinger equation, integrated entirely on the GPU
+// ---------------------------------------------------------------------------------------------
+
+const WAVE_FS: &str = "#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;   // the default for samplers is lowp, which loses most of a float's digits
+uniform sampler2D u_state;   // (re, im)
+uniform sampler2D u_pot;     // (V, wall)
+uniform vec2 u_n;
+uniform float u_dt;
+uniform float u_inv_dx2;
+uniform int u_pass;
+out vec4 o;
+vec2 S(ivec2 c) {
+    if (c.x < 0 || c.y < 0 || c.x >= int(u_n.x) || c.y >= int(u_n.y)) { return vec2(0.0); }
+    return texelFetch(u_state, c, 0).rg;
+}
+void main() {
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    vec2 s = S(c);
+    vec2 p = texelFetch(u_pot, c, 0).rg;
+    bool edge = c.x == 0 || c.y == 0 || c.x == int(u_n.x) - 1 || c.y == int(u_n.y) - 1;
+    if (p.g > 0.5 || edge) { o = vec4(s, 0.0, 1.0); return; }
+    vec2 l = (S(c + ivec2(1, 0)) + S(c - ivec2(1, 0)) + S(c + ivec2(0, 1)) + S(c - ivec2(0, 1)) - 4.0 * s) * u_inv_dx2;
+    if (u_pass == 0) {
+        o = vec4(s.x + u_dt * (-0.5 * l.y + p.r * s.y), s.y, 0.0, 1.0);
+    } else {
+        o = vec4(s.x, s.y - u_dt * (-0.5 * l.x + p.r * s.x), 0.0, 1.0);
+    }
+}
+";
+
+struct WaveRes {
+    prog: u32,
+    tex: [u32; 2],
+    fbo: [u32; 2],
+    pot: u32,
+    n: (usize, usize),
+    dx: f64,
+    dt: f64,
+    cur: usize,
+    wall: Vec<bool>,
+    cache: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+impl Gpu {
+    unsafe fn wave_free(&mut self) {
+        if let Some(w) = self.wave.take() {
+            let gl = &self.gl;
+            (gl.delete_textures)(1, &w.tex[0]);
+            (gl.delete_textures)(1, &w.tex[1]);
+            (gl.delete_textures)(1, &w.pot);
+            (gl.delete_program)(w.prog);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn wave_init(&mut self, nx: usize, ny: usize, re: &[f64], im: &[f64], v: &[f64], wall: &[f64], dx: f64, dt: f64) -> Result<(), String> {
+        if nx < 3 || ny < 3 || nx > self.max_size || ny > self.max_size {
+            return Err(format!("grid {nx} x {ny} is outside 3..{} on this GPU", self.max_size));
+        }
+        self.wave_free();
+        let prog = self.link(VERTEX, WAVE_FS)?;
+        let n = nx * ny;
+        let mut st = vec![0f32; n * 4];
+        let mut pt = vec![0f32; n * 4];
+        for i in 0..n {
+            st[i * 4] = re[i] as f32;
+            st[i * 4 + 1] = im[i] as f32;
+            pt[i * 4] = v[i] as f32;
+            pt[i * 4 + 1] = (wall[i] != 0.0) as u8 as f32;
+        }
+        (self.gl.pixel_storei)(0x0CF5, 4);
+        let t0 = self.new_texture(0x8814, nx, ny, 0x1908, 0x1406, st.as_ptr() as *const c_void);
+        let t1 = self.new_texture(0x8814, nx, ny, 0x1908, 0x1406, st.as_ptr() as *const c_void);
+        let pot = self.new_texture(0x8814, nx, ny, 0x1908, 0x1406, pt.as_ptr() as *const c_void);
+        let (mut f0, mut f1) = (0, 0);
+        (self.gl.gen_framebuffers)(1, &mut f0);
+        (self.gl.gen_framebuffers)(1, &mut f1);
+        self.attach(f0, t0).map_err(|_| "this GPU cannot render to float textures".to_string())?;
+        self.attach(f1, t1)?;
+        self.wave = Some(WaveRes { prog, tex: [t0, t1], fbo: [f0, f1], pot, n: (nx, ny), dx, dt, cur: 0, wall: wall.iter().map(|w| *w != 0.0).collect(), cache: None });
+        Ok(())
+    }
+
+    unsafe fn wave_step(&mut self, steps: usize) -> Result<(), String> {
+        let Some(w) = self.wave.as_ref() else { return Err("wave_init() has not been called".into()) };
+        let (prog, tex, fbo, pot, n, dx, dt, mut cur) = (w.prog, w.tex, w.fbo, w.pot, w.n, w.dx, w.dt, w.cur);
+        let gl = &self.gl;
+        (gl.disable)(0x0BE2);
+        (gl.bind_vertex_array)(self.vao);
+        (gl.viewport)(0, 0, n.0 as i32, n.1 as i32);
+        (gl.use_program)(prog);
+        (gl.uniform2f)(self.uni(prog, "u_n"), n.0 as f32, n.1 as f32);
+        (gl.uniform1f_mode)(self.uni(prog, "u_dt"), dt as f32);
+        (gl.uniform1f_mode)(self.uni(prog, "u_inv_dx2"), (1.0 / (dx * dx)) as f32);
+        (gl.uniform1i)(self.uni(prog, "u_state"), 0);
+        (gl.uniform1i)(self.uni(prog, "u_pot"), 1);
+        (gl.active_texture)(0x84C1);
+        (gl.bind_texture)(0x0DE1, pot);
+        let u_pass = self.uni(prog, "u_pass");
+        for k in 0..steps * 2 {
+            let dst = 1 - cur;
+            (gl.bind_framebuffer)(0x8D40, fbo[dst]);
+            (gl.active_texture)(0x84C0);
+            (gl.bind_texture)(0x0DE1, tex[cur]);
+            (gl.uniform1i)(u_pass, (k % 2) as i32);
+            (gl.draw_arrays)(0x0004, 0, 3);
+            cur = dst;
+        }
+        (gl.active_texture)(0x84C0);
+        let w = self.wave.as_mut().unwrap();
+        w.cur = cur;
+        w.cache = None;
+        self.jobs += 1;
+        Ok(())
+    }
+
+    unsafe fn wave_read(&mut self) -> Result<(), String> {
+        let Some(w) = self.wave.as_ref() else { return Err("wave_init() has not been called".into()) };
+        if w.cache.is_some() {
+            return Ok(());
+        }
+        let (n, f) = (w.n, w.fbo[w.cur]);
+        let gl = &self.gl;
+        (gl.bind_framebuffer)(0x8D40, f);
+        let mut px = vec![0f32; n.0 * n.1 * 4];
+        (gl.pixel_storei)(0x0D05, 4);
+        (gl.read_pixels)(0, 0, n.0 as i32, n.1 as i32, 0x1908, 0x1406, px.as_mut_ptr() as *mut c_void);
+        (gl.finish)();
+        let re = px.chunks_exact(4).map(|c| c[0]).collect();
+        let im = px.chunks_exact(4).map(|c| c[1]).collect();
+        self.wave.as_mut().unwrap().cache = Some((re, im));
+        Ok(())
+    }
+}
+
+/// Start (or restart) the GPU wave solver. `re`, `im`, `v`, `wall` are row-major `nx * ny` grids;
+/// cells with `wall != 0` keep their value (hard walls) and the outermost ring is fixed.
+/// `Ok(false)` means there is no usable GPU (the caller keeps simulating on the CPU).
+#[allow(clippy::too_many_arguments)]
+pub fn wave_init(nx: usize, ny: usize, re: &[f64], im: &[f64], v: &[f64], wall: &[f64], dx: f64, dt: f64) -> Result<bool, String> {
+    match with_gpu(|g| unsafe { g.wave_init(nx, ny, re, im, v, wall, dx, dt) }) {
+        None => Ok(false),
+        Some(r) => r.map(|_| true),
+    }
+}
+
+/// Advance the GPU wave solver by `steps` leapfrog steps (each = one update of re and of im).
+pub fn wave_step(steps: usize) -> Result<(), String> {
+    with_gpu(|g| unsafe { g.wave_step(steps) }).unwrap_or_else(|| Err("no GPU".into()))
+}
+
+/// Probability density `re^2 + im^2` per cell (NaN on wall cells), the grid size and the total
+/// probability `sum * dx^2` over the non-wall cells.
+pub fn wave_density() -> Result<(Vec<f64>, usize, usize, f64), String> {
+    with_gpu(|g| unsafe {
+        g.wave_read()?;
+        let w = g.wave.as_ref().unwrap();
+        let (re, im) = w.cache.as_ref().unwrap();
+        let mut total = 0.0;
+        let d: Vec<f64> = (0..re.len())
+            .map(|i| {
+                if w.wall[i] {
+                    f64::NAN
+                } else {
+                    let v = re[i] as f64 * re[i] as f64 + im[i] as f64 * im[i] as f64;
+                    total += v;
+                    v
+                }
+            })
+            .collect();
+        Ok((d, w.n.0, w.n.1, total * w.dx * w.dx))
+    })
+    .unwrap_or_else(|| Err("no GPU".into()))
+}
+
+/// The current `(re, im)` grids, row-major.
+pub fn wave_get() -> Result<(Vec<f32>, Vec<f32>), String> {
+    with_gpu(|g| unsafe {
+        g.wave_read()?;
+        Ok(g.wave.as_ref().unwrap().cache.clone().unwrap())
+    })
+    .unwrap_or_else(|| Err("no GPU".into()))
+}
+
 enum State {
     Untried,
     Ready(Box<Gpu>),
@@ -948,5 +1137,71 @@ mod tests {
                 panic!("not compiled");
             }
         }
+    }
+
+    /// The GPU leapfrog solver must follow the same scheme as a straightforward CPU version.
+    #[test]
+    fn gpu_wave_solver_matches_the_cpu_scheme() {
+        if !available() {
+            eprintln!("(no GPU / software GL here: GPU test skipped)");
+            return;
+        }
+        let (n, dx, dt, steps) = (24usize, 0.5f64, 0.02f64, 30usize);
+        let gx = |i: usize| -6.0 + i as f64 * dx;
+        let (mut re, mut im, mut v, mut wall) = (vec![0.0; n * n], vec![0.0; n * n], vec![0.0; n * n], vec![0.0; n * n]);
+        for j in 0..n {
+            for i in 0..n {
+                let k = j * n + i;
+                let (x, y) = (gx(i) + 1.5, gx(j));
+                let g = (-(x * x + y * y) / 2.0).exp();
+                re[k] = g * (1.5 * gx(i)).cos();
+                im[k] = g * (1.5 * gx(i)).sin();
+                v[k] = if (gx(i) - 2.0).abs() < 0.4 && gx(j).abs() > 1.0 { 3.0 } else { 0.0 };
+                if i == 0 || j == 0 || i == n - 1 || j == n - 1 || gx(i).abs() > 5.0 {
+                    wall[k] = 1.0;
+                }
+            }
+        }
+        let (r0, i0) = (re.clone(), im.clone());
+        // CPU reference
+        let at = |a: &[f64], k: usize, off: isize| a[(k as isize + off) as usize];
+        for _ in 0..steps {
+            for pass in 0..2 {
+                let src = if pass == 0 { im.clone() } else { re.clone() };
+                for j in 1..n - 1 {
+                    for i in 1..n - 1 {
+                        let k = j * n + i;
+                        if wall[k] != 0.0 {
+                            continue;
+                        }
+                        let lap = (at(&src, k, -1) + at(&src, k, 1) + at(&src, k, -(n as isize)) + at(&src, k, n as isize) - 4.0 * src[k]) / (dx * dx);
+                        if pass == 0 {
+                            re[k] += dt * (-0.5 * lap + v[k] * im[k]);
+                        } else {
+                            im[k] -= dt * (-0.5 * lap + v[k] * re[k]);
+                        }
+                    }
+                }
+            }
+        }
+        if !wave_init(n, n, &r0, &i0, &v, &wall, dx, dt).unwrap() {
+            return;
+        }
+        wave_step(steps).unwrap();
+        let (dens, nx, ny, total) = wave_density().unwrap();
+        assert_eq!((nx, ny), (n, n));
+        let mut worst: f64 = 0.0;
+        let mut cpu_total = 0.0;
+        for k in 0..n * n {
+            if wall[k] != 0.0 {
+                assert!(dens[k].is_nan(), "walls are NaN in the density");
+            } else {
+                let c = re[k] * re[k] + im[k] * im[k];
+                cpu_total += c;
+                worst = worst.max((dens[k] - c).abs());
+            }
+        }
+        assert!(worst < 1e-4, "GPU and CPU densities differ by {worst}");
+        assert!((total - cpu_total * dx * dx).abs() < 1e-3 * total.max(1e-9), "totals {total} vs {}", cpu_total * dx * dx);
     }
 }

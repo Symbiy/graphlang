@@ -1205,4 +1205,33 @@ mod style_tests {
         assert!(it.run("image([[1]], 0, 0, 1, 1, \"nope\");").is_err());
         assert!(it.run("image_flat([1, 2, 3], 2, 0, 0, 1, 1);").is_err());
     }
+
+    #[test]
+    fn wave_builtins_run_on_the_gpu_when_there_is_one() {
+        let mut it = Interp::new();
+        it.run("let N = 40; let dx = 0.5; let dt = 0.02;
+            let re = fill(N * N, 0); let im = fill(N * N, 0); let V = fill(N * N, 0); let wall = fill(N * N, 0);
+            for j in range(0, N) { for i in range(0, N) {
+                let x = i * dx - 10; let y = j * dx - 10; let g = exp(-(x * x + y * y) / 2);
+                re[j * N + i] = g * cos(x); im[j * N + i] = g * sin(x);
+            } }
+            let s = 0; for n in range(0, N * N) { s += re[n] * re[n] + im[n] * im[n]; }
+            let c = 1 / sqrt(s * dx * dx);
+            for n in range(0, N * N) { re[n] = re[n] * c; im[n] = im[n] * c; }
+            let ok = wave_init(re, im, V, wall, N, dx, dt);
+            let p0 = 0; let p1 = 0; let n_re = 0;
+            if ok { p0 = wave_norm(); wave_step(50); p1 = wave_norm(); wave_image(-10, -10, 10, 10, \"inferno\", 0, 0.1); n_re = len(wave_get()[0]); }")
+            .unwrap();
+        if !it.globals.get("ok").unwrap().truthy() {
+            eprintln!("(no GPU / software GL here: wave test skipped)");
+            return;
+        }
+        let num = |k: &str| to_f(&it.globals.get(k).unwrap()).unwrap();
+        assert!((num("p0") - 1.0).abs() < 1e-6);
+        assert!((num("p1") - 1.0).abs() < 2e-3, "probability is conserved: {}", num("p1"));
+        assert_eq!(num("n_re"), 1600.0);
+        assert!(matches!(it.scene.items.last(), Some(Item::Image { nx: 40, ny: 40, .. })));
+        assert!(it.run("wave_init([1, 2], [1, 2], [1, 2], [1, 2], 3, 1, 1);").is_err(), "nx must divide the size");
+        assert!(it.run("wave_init([1,2,3,4], [1,2,3,4], [1,2,3,4], [1,2,3], 2, 1, 1);").is_err(), "grids must have equal sizes");
+    }
 }

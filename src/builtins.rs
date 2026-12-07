@@ -12,7 +12,7 @@ const OTHERS: &[&str] = &[
     "values", "has", "str", "num", "split", "trim", "upper", "lower", "replace", "starts_with",
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
     "remove_file", "input", "time", "random", "randint", "normal", "seed", "exit", "type", "assert", "min", "max", "log", "plot",
-    "points", "polygon", "image", "image_flat", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
+    "wave_init", "wave_step", "wave_get", "wave_image", "wave_norm", "points", "polygon", "image", "image_flat", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
     "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
 
@@ -961,6 +961,72 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
         "gpu" => {
             arity(&a, 1, 1, name)?;
             it.scene.gpu = Some(a[0].truthy());
+            Ok(Nil)
+        }
+        "wave_init" => {
+            // wave_init(re, im, V, wall, nx, dx, dt) -> true on the GPU, false when there is none
+            arity(&a, 7, 7, name)?;
+            let grid = |i: usize| -> Res<Vec<f64>> {
+                let mut v = Vec::new();
+                flatten_nums(&[a[i].clone()], &mut v).map_err(|e| format!("{name}: argument {}: {e}", i + 1))?;
+                Ok(v)
+            };
+            let (re, im, v, wall) = (grid(0)?, grid(1)?, grid(2)?, grid(3)?);
+            let nxf = num(&a, 4, name)?;
+            let (dx, dt) = (num(&a, 5, name)?, num(&a, 6, name)?);
+            if nxf < 3.0 || nxf.fract() != 0.0 || re.is_empty() || re.len() % (nxf as usize) != 0 {
+                return Err(format!("{name}: nx must divide the grid size ({})", re.len()));
+            }
+            let nx = nxf as usize;
+            if [im.len(), v.len(), wall.len()].iter().any(|l| *l != re.len()) {
+                return Err(format!("{name}: re, im, V and wall must all have {} values", re.len()));
+            }
+            if !(dx > 0.0 && dt > 0.0) {
+                return Err(format!("{name}: dx and dt must be positive"));
+            }
+            let ok = crate::gpu::wave_init(nx, re.len() / nx, &re, &im, &v, &wall, dx, dt).map_err(|e| format!("{name}: {e}"))?;
+            Ok(Value::Bool(ok))
+        }
+        "wave_step" => {
+            arity(&a, 0, 1, name)?;
+            let n = if a.is_empty() { 1.0 } else { num(&a, 0, name)? };
+            if n < 0.0 || n.fract() != 0.0 {
+                return Err(format!("{name}: the number of steps must be a whole number"));
+            }
+            crate::gpu::wave_step(n as usize).map_err(|e| format!("{name}: {e}"))?;
+            Ok(Nil)
+        }
+        "wave_get" => {
+            // wave_get() -> [re, im]: the current wavefunction as two flat lists (row-major)
+            arity(&a, 0, 0, name)?;
+            let (re, im) = crate::gpu::wave_get().map_err(|e| format!("{name}: {e}"))?;
+            let l = |v: Vec<f32>| Value::list(v.into_iter().map(|x| Value::Num(x as f64)).collect());
+            Ok(Value::list(vec![l(re), l(im)]))
+        }
+        "wave_norm" => {
+            arity(&a, 0, 0, name)?;
+            let (_, _, _, total) = crate::gpu::wave_density().map_err(|e| format!("{name}: {e}"))?;
+            Ok(Value::Num(total))
+        }
+        "wave_image" => {
+            // wave_image(x0, y0, x1, y1, [cmap], [lo], [hi], [alpha], [smooth]): heat map of |psi|^2
+            arity(&a, 4, 9, name)?;
+            let (x0, y0, x1, y1) = (num(&a, 0, name)?, num(&a, 1, name)?, num(&a, 2, name)?, num(&a, 3, name)?);
+            let given = |i: usize| a.get(i).filter(|v| !matches!(v, Value::Nil));
+            let cmap = match given(4) {
+                Some(Value::Str(s)) => s.to_string(),
+                Some(_) => return Err(format!("{name}: colour map must be a name")),
+                None => "inferno".to_string(),
+            };
+            if !crate::scene::colormap_known(&cmap) {
+                return Err(format!("{name}: unknown colour map '{cmap}'"));
+            }
+            let opt = |i: usize| -> Res<Option<f64>> { given(i).map(|v| to_f(v).map_err(|e| format!("{name}: {e}"))).transpose() };
+            let (lo, hi) = (opt(5)?, opt(6)?);
+            let alpha = opt(7)?.unwrap_or(1.0).clamp(0.0, 1.0);
+            let smooth = given(8).map_or(true, |v| v.truthy());
+            let (vals, nx, ny, _) = crate::gpu::wave_density().map_err(|e| format!("{name}: {e}"))?;
+            it.scene.items.push(Item::Image { vals, nx, ny, x0, y0, x1, y1, cmap, lo, hi, alpha, smooth });
             Ok(Nil)
         }
         "gpu_info" => {
