@@ -1,0 +1,146 @@
+` Spring-mass square lattice.
+  N x N point masses. Springs join
+    - adjacent points (left/right, up/down):  rest length x0
+    - diagonal neighbours:                    rest length sqrt(2) * x0
+  Every spring has stiffness k and a dashpot (damping on the relative speed along the spring).
+  Controls:  left mouse button = grab the nearest point and drag it
+             right mouse button = reset the lattice
+             sliders = stiffness k, damping, gravity
+  Colours: red = stretched, blue = compressed, grey = at rest length. `
+
+let N = 30;                 // points per side
+let x0 = 1;                 // rest length of adjacent springs (diagonals: sqrt(2) * x0)
+let m = 1;                  // mass of every point
+let k = slider(5, 200, 60);                 // spring stiffness
+let damp = slider(0, 3, 0.3, 0.05);         // spring damping
+let g = slider(0, 20, 0, 0.1);              // gravity (0 = floating lattice)
+let kmouse = 150;           // strength of the mouse "hand"
+let e = 0.4;                // bounciness of the walls (1 = perfectly elastic)
+let h = 0.005;              // physics time step (stable while h < 0.5*sqrt(m/k) / 4)
+let sub = 3;                // physics steps per drawn frame
+let XL = -9;
+let XR = 9;
+let YB = 0;
+
+let n = N * N;
+let px = fill(n, 0);
+let py = fill(n, 0);
+let vx = fill(n, 0);
+let vy = fill(n, 0);
+let fx = fill(n, 0);
+let fy = fill(n, 0);
+let grab = -1;
+
+// ---- springs: endpoint a, endpoint b, rest length in units of x0 ----
+let sa = [];
+let sb = [];
+let sr = [];
+for j in range(N) {
+    for i in range(N) {
+        let a = j * N + i;
+        if i + 1 < N { push(sa, a); push(sb, a + 1); push(sr, 1); }
+        if j + 1 < N { push(sa, a); push(sb, a + N); push(sr, 1); }
+        if i + 1 < N and j + 1 < N {
+            push(sa, a);     push(sb, a + N + 1); push(sr, sqrt(2));
+            push(sa, a + 1); push(sb, a + N);     push(sr, sqrt(2));
+        }
+    }
+}
+let ns = len(sa);
+
+// ---- start: lattice squeezed in x and stretched in y, so it "breathes" when released ----
+fn reset() {
+    for j in range(N) {
+        for i in range(N) {
+            let a = j * N + i;
+            px[a] = (i - (N - 1) / 2) * x0 * 0.7;
+            py[a] = 6 + (j - (N - 1) / 2) * x0 * 1.3;
+            vx[a] = 0;
+            vy[a] = 0;
+        }
+    }
+}
+reset();
+
+fn physics() {
+    let c = damp;
+    for a in range(n) { fx[a] = 0; fy[a] = -m * g; }
+    for s in range(ns) {
+        let a = sa[s];
+        let b = sb[s];
+        let dx = px[b] - px[a];
+        let dy = py[b] - py[a];
+        let L = sqrt(dx * dx + dy * dy);
+        if L > 0.000001 {
+            let ux = dx / L;
+            let uy = dy / L;
+            let rel = (vx[b] - vx[a]) * ux + (vy[b] - vy[a]) * uy;
+            let f = k * (L - sr[s] * x0) + c * rel;     // force on a toward b
+            fx[a] += f * ux;  fy[a] += f * uy;
+            fx[b] -= f * ux;  fy[b] -= f * uy;
+        }
+    }
+    if grab >= 0 {
+        fx[grab] += kmouse * (mouse_x() - px[grab]) - 2 * vx[grab];
+        fy[grab] += kmouse * (mouse_y() - py[grab]) - 2 * vy[grab];
+    }
+    for a in range(n) {
+        vx[a] += fx[a] / m * h;
+        vy[a] += fy[a] / m * h;
+        px[a] += vx[a] * h;
+        py[a] += vy[a] * h;
+        if px[a] < XL { px[a] = XL; vx[a] = -e * vx[a]; }
+        if px[a] > XR { px[a] = XR; vx[a] = -e * vx[a]; }
+        if py[a] < YB { py[a] = YB; vy[a] = -e * vy[a]; }
+    }
+}
+
+fn clamp1(t) { return max(-1, min(1, t)); }
+
+fn step(dt) {
+    if mouse_pressed(3) { reset(); grab = -1; }
+    if mouse_pressed(1) {
+        let best = -1;
+        let bd = 1.5;
+        for a in range(n) {
+            let d = sqrt((px[a] - mouse_x()) ^ 2 + (py[a] - mouse_y()) ^ 2);
+            if d < bd { bd = d; best = a; }
+        }
+        grab = best;
+    }
+    if not mouse_down(1) { grab = -1; }
+
+    for s in range(sub) { physics(); }
+
+    // ---- draw springs, coloured by strain ----
+    let pe = 0;
+    for s in range(ns) {
+        let a = sa[s];
+        let b = sb[s];
+        let L = sqrt((px[b] - px[a]) ^ 2 + (py[b] - py[a]) ^ 2);
+        let L0 = sr[s] * x0;
+        pe += 0.5 * k * (L - L0) ^ 2;
+        let t = clamp1((L - L0) / L0 / 0.25);
+        let col = rgb(120 + 120 * max(t, 0) - 90 * max(-t, 0), 120 - 70 * abs(t), 120 + 120 * max(-t, 0) - 90 * max(t, 0));
+        if sr[s] > 1 { line(px[a], py[a], px[b], py[b], col, 1, 0.55); }
+        else { line(px[a], py[a], px[b], py[b], col, 2); }
+    }
+    let ke = 0;
+    let pts = [];
+    for a in range(n) {
+        ke += 0.5 * m * (vx[a] ^ 2 + vy[a] ^ 2);
+        pe += m * g * py[a];
+        push(pts, [px[a], py[a]]);
+    }
+    points(pts, "black", 4);
+    if grab >= 0 { points([[px[grab], py[grab]]], "orange", 8); }
+
+    line(XL, YB, XR, YB, "black", 3);
+    hud(10, 10, "KE " + format("{.1}", ke) + "   PE " + format("{.1}", pe) + "   total " + format("{.1}", ke + pe), 16);
+    hud(10, 32, "drag: left mouse   reset: right mouse", 14);
+}
+
+title("Spring-mass lattice");
+view(-10, 10, -1.5, 11.5);
+lock_view(true);
+ticker(step, 60);

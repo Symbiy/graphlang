@@ -1,0 +1,130 @@
+` 2D XY model, Metropolis Monte Carlo.
+  Every lattice site holds a spin that is a unit vector with a continuous angle theta (not just +1/-1):
+      H = -J * sum over neighbouring pairs of cos(theta_i - theta_j)  -  h * sum_i cos(theta_i - phi)
+  Colour of a site = one component of its spin, from -1 (blue) through 0 (grey) to +1 (red):
+      colorby = 0: cos(theta), the x-component      colorby = 1: sin(theta), the y-component
+  Spins pointing exactly along +x are pure red, along -x pure blue, and everything in between
+  is a gradient.  The world wraps around (periodic boundaries).
+
+  Things to try:  T well below ~0.9 J: spins order into big smooth domains (quasi-long-range
+  order). Above it, thermal vortices unbind and the lattice turns to noise (the
+  Berezinskii-Kosterlitz-Thouless transition, T_c ~ 0.89 J). Turn on "vortices" to see them
+  appear as vortex / antivortex pairs. Turn on a field h to magnetise the sample.
+
+  Mouse:  left drag = paint spins pointing +x (red)     right drag = paint spins pointing -x (blue)
+          middle click = scramble all spins (hot start) `
+
+let N = 40;                                       // lattice is N x N
+let T = slider(0.05, 3, 0.5, 0.05);               // temperature (in units of J = 1)
+let J = slider(0, 2, 1, 0.05);                    // coupling: >0 aligns neighbours, <0 anti-aligns
+let H = slider(-2, 2, 0, 0.05);                   // external field strength h
+let Hang = slider(0, 360, 0, 5);                  // field direction phi, in degrees
+let dmax = slider(0.1, 3.14, 1, 0.05);            // largest angle change tried per move
+let sweeps = slider(1, 10, 2, 1);                 // Monte Carlo sweeps per frame (speed)
+let colorby = slider(0, 1, 0, 1);                    // colour by 0 = cos(theta), 1 = sin(theta)
+let arrows = slider(0, 1, 0, 1);                  // 1 = draw an arrow on each spin
+let vortices = slider(0, 1, 0, 1);                // 1 = mark vortices (white) and antivortices (black)
+
+let n = N * N;
+let tau = 2 * pi;
+let ang = fill(n, 0);
+seed(3);
+
+fn scramble() {
+    for q in range(n) { ang[q] = random(0, tau); }
+}
+scramble();
+
+fn sweep() {
+    let ha = Hang * pi / 180;
+    for q in range(n) {
+        let i = randint(N - 1);
+        let j = randint(N - 1);
+        let a = j * N + i;
+        let th = ang[a];
+        let nt = th + random(-dmax, dmax);
+        let r = ang[j * N + (i + 1) % N];
+        let l = ang[j * N + (i + N - 1) % N];
+        let u = ang[((j + 1) % N) * N + i];
+        let d = ang[((j + N - 1) % N) * N + i];
+        let dE = -J * (cos(nt - r) + cos(nt - l) + cos(nt - u) + cos(nt - d)
+                       - cos(th - r) - cos(th - l) - cos(th - u) - cos(th - d))
+                 - H * (cos(nt - ha) - cos(th - ha));
+        if dE <= 0 or random() < exp(-dE / T) {
+            ang[a] = (nt + tau) % tau;
+        }
+    }
+}
+
+// angle difference wrapped into [-pi, pi]
+fn wrap(d) { return d - tau * round(d / tau); }
+
+fn step(dt) {
+    if mouse_pressed(2) { scramble(); }
+    // painting: left = +x (red), right = -x (blue), brush radius 1.5 sites
+    let paint = -1;
+    if mouse_down(1) { paint = 0; }
+    if mouse_down(3) { paint = pi; }
+    if paint >= 0 and mouse_inside() {
+        let mx = mouse_x();
+        let my = mouse_y();
+        for j in range(max(0, floor(my - 2)), min(N - 1, floor(my + 2)) + 1) {
+            for i in range(max(0, floor(mx - 2)), min(N - 1, floor(mx + 2)) + 1) {
+                if (i + 0.5 - mx) ^ 2 + (j + 0.5 - my) ^ 2 < 2.25 { ang[j * N + i] = paint; }
+            }
+        }
+    }
+
+    for s in range(sweeps) { sweep(); }
+
+    // ---- colours ----
+    let vals = fill(n, 0);
+    for a in range(n) {
+        if colorby < 0.5 { vals[a] = cos(ang[a]); } else { vals[a] = sin(ang[a]); }
+    }
+    image_flat(vals, N, 0, 0, N, N, "coolwarm", -1, 1, 1, false);
+
+    if arrows > 0.5 {
+        for a in range(n) {
+            let cx = a % N + 0.5;
+            let cy = floor(a / N) + 0.5;
+            let c = cos(ang[a]) * 0.38;
+            let s = sin(ang[a]) * 0.38;
+            line(cx - c, cy - s, cx + c, cy + s, "black", 1.2, 0.8);
+        }
+    }
+
+    // ---- measurements (and vortices) ----
+    let ha = Hang * pi / 180;
+    let mx = 0;
+    let my = 0;
+    let en = 0;
+    for j in range(N) {
+        for i in range(N) {
+            let a = j * N + i;
+            let t = ang[a];
+            let r = ang[j * N + (i + 1) % N];
+            let u = ang[((j + 1) % N) * N + i];
+            mx += cos(t);
+            my += sin(t);
+            en += -J * (cos(t - r) + cos(t - u)) - H * cos(t - ha);
+            if vortices > 0.5 {
+                let ru = ang[((j + 1) % N) * N + (i + 1) % N];
+                let w = (wrap(r - t) + wrap(ru - r) + wrap(u - ru) + wrap(t - u)) / tau;
+                if w > 0.5 { points([[i + 1, j + 1]], "white", 3); }
+                if w < -0.5 { points([[i + 1, j + 1]], "black", 3); }
+            }
+        }
+    }
+    let M = sqrt(mx * mx + my * my) / n;
+    hud(10, 10, "T = " + format("{.2}", T) + "   |M| = " + format("{.3}", M) + "   E/N = " + format("{.3}", en / n), 16, "white");
+    hud(10, 32, "paint: left / right drag   scramble: middle click", 13, "white");
+}
+
+title("XY model");
+size(720, 720);
+view(0, N, 0, N);
+lock_view(true);
+grid("none");
+axes(false);
+ticker(step, 30);

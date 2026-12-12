@@ -1,0 +1,160 @@
+` Particle Life: a few species of particles, each pulling or pushing every other species
+  according to a random attraction matrix. Out of these simple rules come cells, orbits,
+  chasing "predators", and swarms.
+
+  Rules (for particle i of species a and neighbour j of species b at distance r, scaled by rmax):
+    r < beta           : everyone repels (the soft core, so particles do not pile up)
+    beta < r < 1       : force = M[a][b] * (a triangle that peaks halfway between beta and 1)
+  M > 0 means a is attracted to b, M < 0 means a flees from b. M is not symmetric,
+  so a can chase b while b runs away from a.
+  The world wraps around at the edges.
+
+  Controls:  left mouse   = hold to pull particles near the pointer toward it
+             right mouse  = new random rules (matrix)
+             middle mouse = scatter the particles again
+             sliders      = interaction strength, interaction radius, friction
+  Top-left: the rule matrix. Rows = the species that feels the force, columns = the species
+  that causes it. Green = attracts, red = repels, bigger dot = stronger. `
+
+let K = 5;                       // number of species
+let n = 220;                     // number of particles
+let beta = 0.3;                  // size of the repulsive core, as a fraction of rmax
+let force = slider(1, 30, 10);               // strength of all interactions
+let rmax = slider(0.05, 0.3, 0.1, 0.01);     // interaction radius (world is 1 x 1)
+let halflife = slider(0.01, 0.3, 0.04, 0.01);  // friction: speed halves every `halflife` seconds
+let seedv = 7;
+
+let px = fill(n, 0);
+let py = fill(n, 0);
+let vx = fill(n, 0);
+let vy = fill(n, 0);
+let sp = fill(n, 0);             // species of each particle
+let M = fill(K * K, 0);          // M[a*K + b]: how species a reacts to species b
+
+fn new_rules() {
+    for q in range(K * K) { M[q] = random(-1, 1); }
+}
+
+fn scatter() {
+    for i in range(n) {
+        px[i] = random();
+        py[i] = random();
+        vx[i] = 0;
+        vy[i] = 0;
+        sp[i] = randint(K - 1);          // 0 .. K-1
+    }
+}
+
+seed(seedv);
+new_rules();
+scatter();
+
+// triangle-shaped force profile
+fn profile(s, a) {
+    if s < beta { return s / beta - 1; }
+    return a * (1 - abs(2 * s - 1 - beta) / (1 - beta));
+}
+
+fn step(dt) {
+    if dt > 0.03 { dt = 0.03; }
+    if mouse_pressed(3) { new_rules(); }
+    if mouse_pressed(2) { scatter(); }
+
+    // ---- spatial grid: cells at least rmax wide, so only the 3x3 neighbourhood matters ----
+    let nc = max(3, floor(1 / rmax));
+    let cs = 1 / nc;
+    let cells = [];
+    for c in range(nc * nc) { push(cells, []); }
+    for i in range(n) {
+        let cx = min(nc - 1, floor(px[i] / cs));
+        let cy = min(nc - 1, floor(py[i] / cs));
+        push(cells[cy * nc + cx], i);
+    }
+
+    let fric = 0.5 ^ (dt / halflife);
+    let grab = mouse_down(1) and mouse_inside();
+    let mx = mouse_x();
+    let my = mouse_y();
+
+    for i in range(n) {
+        let cx = min(nc - 1, floor(px[i] / cs));
+        let cy = min(nc - 1, floor(py[i] / cs));
+        let fx = 0;
+        let fy = 0;
+        let row = sp[i] * K;
+        for oy in range(-1, 2) {
+            let yy = (cy + oy + nc) % nc;
+            for ox in range(-1, 2) {
+                let xx = (cx + ox + nc) % nc;
+                let cell = cells[yy * nc + xx];
+                for jj in range(len(cell)) {
+                    let j = cell[jj];
+                    if j != i {
+                        let dx = px[j] - px[i];
+                        let dy = py[j] - py[i];
+                        if dx > 0.5 { dx -= 1; }
+                        if dx < -0.5 { dx += 1; }
+                        if dy > 0.5 { dy -= 1; }
+                        if dy < -0.5 { dy += 1; }
+                        let r2 = dx * dx + dy * dy;
+                        if r2 > 0 and r2 < rmax * rmax {
+                            let r = sqrt(r2);
+                            let f = profile(r / rmax, M[row + sp[j]]);
+                            fx += f * dx / r;
+                            fy += f * dy / r;
+                        }
+                    }
+                }
+            }
+        }
+        vx[i] = vx[i] * fric + fx * rmax * force * dt;
+        vy[i] = vy[i] * fric + fy * rmax * force * dt;
+        if grab {
+            let dx = mx - px[i];
+            let dy = my - py[i];
+            let d = sqrt(dx * dx + dy * dy);
+            if d < 0.2 and d > 0.001 {
+                vx[i] += dx / d * (0.2 - d) * 15 * dt;
+                vy[i] += dy / d * (0.2 - d) * 15 * dt;
+            }
+        }
+    }
+    for i in range(n) {
+        px[i] = (px[i] + vx[i] * dt + 1) % 1;
+        py[i] = (py[i] + vy[i] * dt + 1) % 1;
+    }
+
+    // ---- draw: one colour per species ----
+    for a in range(K) {
+        let pts = [];
+        for i in range(n) {
+            if sp[i] == a { push(pts, [px[i], py[i]]); }
+        }
+        points(pts, hsl(360 * a / K, 1, 0.55), 3.5);
+    }
+
+    // ---- the rule matrix, top-left ----
+    let ox = 0.05;
+    let oy = 0.93;
+    let st = 0.034;
+    for a in range(K) {
+        points([[ox - st, oy - a * st]], hsl(360 * a / K, 1, 0.55), 2);
+        points([[ox + a * st, oy + st]], hsl(360 * a / K, 1, 0.55), 2);
+        for b in range(K) {
+            let v = M[a * K + b];
+            let col = "#ff3030";
+            if v > 0 { col = "#30ff60"; }
+            points([[ox + b * st, oy - a * st]], col, 0.6 + 1.6 * abs(v));
+        }
+    }
+    hud(10, -10, "right click: new rules   middle click: scatter   left hold: pull", 13, "gray");
+}
+
+title("Particle life");
+size(720, 720);
+view(0, 1, 0, 1);
+lock_view(true);
+background("black");
+grid("none");
+axes(false);
+ticker(step, 60);

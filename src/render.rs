@@ -727,20 +727,45 @@ impl Canvas {
             }
             return;
         }
-        let mut cov = vec![0f32; self.w * self.h];
-        let w = self.w;
+        // Coverage is accumulated only inside the strokes' bounding box: a short translucent
+        // line must not cost a pass over the whole canvas.
+        let segs: Vec<[(f64, f64); 2]> = segs.collect();
+        let (mut lx, mut ly, mut hx, mut hy) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for [a, b] in &segs {
+            for p in [a, b] {
+                if p.0.is_finite() && p.1.is_finite() {
+                    lx = lx.min(p.0);
+                    hx = hx.max(p.0);
+                    ly = ly.min(p.1);
+                    hy = hy.max(p.1);
+                }
+            }
+        }
+        if lx > hx {
+            return;
+        }
+        let hw = width / 2.0 + 1.5;
+        let bx0 = (lx - hw).floor().max(0.0) as usize;
+        let by0 = (ly - hw).floor().max(0.0) as usize;
+        let bx1 = (hx + hw).ceil().min(self.w as f64 - 1.0);
+        let by1 = (hy + hw).ceil().min(self.h as f64 - 1.0);
+        if bx1 < bx0 as f64 || by1 < by0 as f64 {
+            return;
+        }
+        let (bx1, by1) = (bx1 as usize, by1 as usize);
+        let bw = bx1 - bx0 + 1;
+        let mut cov = vec![0f32; bw * (by1 - by0 + 1)];
         for [a, b] in segs {
             self.seg_cov(a, b, width, |x, y, v| {
-                let slot = &mut cov[y * w + x];
-                *slot = slot.max(v as f32);
+                if x >= bx0 && x <= bx1 && y >= by0 && y <= by1 {
+                    let slot = &mut cov[(y - by0) * bw + (x - bx0)];
+                    *slot = slot.max(v as f32);
+                }
             });
         }
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let v = cov[y * self.w + x] as f64;
-                if v > 0.0 {
-                    self.blend(x, y, c, v * alpha);
-                }
+        for (i, &v) in cov.iter().enumerate() {
+            if v > 0.0 {
+                self.blend(bx0 + i % bw, by0 + i / bw, c, v as f64 * alpha);
             }
         }
     }
