@@ -1,0 +1,34 @@
+// Mouse and keyboard demo. Click the graph first so it has keyboard focus.
+//   WASD / arrow keys  move the ball      left click  drop a marker
+//   right mouse button  hold to pull the ball toward the pointer
+//   mouse wheel  resize the ball          Esc  quit (exported app)
+lock_view(true);
+view(-10, 10, -6, 6);
+title("input demo");
+
+let px = 0;
+let py = 0;
+let size = 6;
+let marks = [];
+
+fn step(dt) {
+    let speed = 6;
+    if key_down("shift") { speed = 12; }
+    if key_down("a") or key_down("left")  { px -= speed * dt; }
+    if key_down("d") or key_down("right") { px += speed * dt; }
+    if key_down("w") or key_down("up")    { py += speed * dt; }
+    if key_down("s") or key_down("down")  { py -= speed * dt; }
+    if mouse_down("right") {
+        px += (mouse_x() - px) * 4 * dt;
+        py += (mouse_y() - py) * 4 * dt;
+    }
+    size = max(2, min(30, size + mouse_wheel()));
+    if mouse_pressed(1) { push(marks, [mouse_x(), mouse_y()]); }
+    if key_pressed("c") { marks = []; }
+
+    if len(marks) > 0 { points(marks, "blue"); }
+    points([[px, py]], "red", size);
+    points([[mouse_x(), mouse_y()]], "gray");
+    hud(10, 10, format("ball ({}, {})  markers {}  C clears", round(px), round(py), len(marks)));
+}
+ticker(step, 60);

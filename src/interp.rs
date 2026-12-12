@@ -255,6 +255,8 @@ pub struct Interp {
     /// Sliders declared by `slider(...)`, and the values the window remembers for them.
     pub sliders: Vec<crate::scene::SliderDef>,
     pub slider_values: HashMap<String, f64>,
+    /// Mouse and keyboard state the window hands to the program (read by `mouse_x()`, `key_down()`, ...).
+    pub input: crate::input::Input,
     modules: HashMap<String, Value>,
     importing: Vec<String>,
     depth: usize,
@@ -316,6 +318,7 @@ impl Interp {
             sim_time: 0.0,
             sliders: Vec::new(),
             slider_values: HashMap::new(),
+            input: Default::default(),
             importing: Vec::new(),
             depth: 0,
         }
@@ -751,7 +754,7 @@ mod tests {
 
     #[test]
     fn file_io() {
-        let p = std::env::temp_dir().join("graphlang_test_io.txt");
+        let p = std::env::temp_dir().join("gepacs_test_io.txt");
         let src = format!(
             "write_file(\"{0}\", \"x\\ny\"); append_file(\"{0}\", \"\\nz\"); print(lines(\"{0}\"), exists(\"{0}\")); remove_file(\"{0}\"); print(exists(\"{0}\"));",
             p.display()
@@ -841,7 +844,7 @@ mod tests {
 
     #[test]
     fn imports() {
-        let dir = std::env::temp_dir().join(format!("graphlang_import_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gepacs_import_test_{}", std::process::id()));
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(dir.join("util.gl"), "print(\"loading util\");\nlet k = 21;\nfn double(x) { return x * 2 + zero(); }\nfn zero() { return 0; }\nlet hidden_call = double(1);").unwrap();
         std::fs::write(dir.join("lib/deep.gl"), "import \"../util\" as u;\nfn quad(x) { return u.double(u.double(x)); }").unwrap();
@@ -1233,5 +1236,31 @@ mod style_tests {
         assert!(matches!(it.scene.items.last(), Some(Item::Image { nx: 40, ny: 40, .. })));
         assert!(it.run("wave_init([1, 2], [1, 2], [1, 2], [1, 2], 3, 1, 1);").is_err(), "nx must divide the size");
         assert!(it.run("wave_init([1,2,3,4], [1,2,3,4], [1,2,3,4], [1,2,3], 2, 1, 1);").is_err(), "grids must have equal sizes");
+    }
+}
+
+#[cfg(test)]
+mod input_builtin_tests {
+    use super::*;
+
+    #[test]
+    fn input_builtins_read_the_state_and_validate_arguments() {
+        let mut it = Interp::new();
+        it.input.mouse = (1.5, -2.0);
+        it.input.buttons = 0b100;
+        it.input.keys.insert("space".into());
+        it.input.pressed.insert("up".into());
+        it.run("let a = mouse_x(); let b = mouse_y(); let p = mouse_pos(); let r = mouse_down(3); let l = mouse_down();\n\
+                let s = key_down(\" \"); let u = key_pressed(\"Up\"); let n = key_down(\"w\"); let ks = keys_down();").unwrap();
+        let g = |n: &str| it.globals.get(n).unwrap().repr();
+        assert_eq!((g("a").as_str(), g("b").as_str()), ("1.5", "-2"));
+        assert_eq!(g("p"), "[1.5, -2]");
+        assert_eq!((g("r").as_str(), g("l").as_str()), ("true", "false"));
+        assert_eq!((g("s").as_str(), g("u").as_str(), g("n").as_str()), ("true", "true", "false"));
+        assert_eq!(g("ks"), "[\"space\"]");
+        assert!(it.input.used_mouse && it.input.used_keys);
+        assert!(Interp::new().run("mouse_down(7);").is_err());
+        assert!(Interp::new().run("key_down(5);").is_err());
+        assert!(Interp::new().run("mouse_x(1);").is_err());
     }
 }

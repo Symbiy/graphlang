@@ -1,5 +1,5 @@
 //! cargo run --release --example bench
-use graphlang::{builtins::make_callable, fast::par_map, interp::Interp, scene::Callable};
+use gepacs::{builtins::make_callable, fast::par_map, interp::Interp, scene::Callable};
 use std::time::Instant;
 
 fn main() {

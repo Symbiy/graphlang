@@ -217,7 +217,7 @@ pub struct Scene {
     pub show_yticks: bool,
     pub show_axes: bool,
     pub background: Color,
-    /// `gpu(true/false)` from the program; `None` follows `--gpu` / GRAPHLANG_GPU.
+    /// `gpu(true/false)` from the program; `None` follows `--gpu` / GEPACS_GPU.
     pub gpu: Option<bool>,
     /// When true the window cannot pan/zoom: the view stays exactly as the program set it.
     pub lock_view: bool,

@@ -153,8 +153,13 @@ impl Editor {
 
     /// Ordered selection ((row, col), (row, col)), or None when empty.
     pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
-        let a = self.anchor?;
-        let b = (self.cy, self.cx);
+        // clamp so a stale position can never index outside the text
+        let clamp = |(r, c): (usize, usize)| {
+            let r = r.min(self.lines.len() - 1);
+            (r, c.min(self.lines[r].len()))
+        };
+        let a = clamp(self.anchor?);
+        let b = clamp((self.cy, self.cx));
         if a == b {
             None
         } else if a < b {
@@ -249,6 +254,7 @@ impl Editor {
     fn insert_raw(&mut self, c: char) {
         self.delete_selection();
         // typing '}' on an otherwise blank, indented line dedents one level
+        self.clamp_cx();
         if c == '}' {
             let line = &mut self.lines[self.cy];
             if self.cx >= 4 && line[..self.cx].iter().all(|ch| *ch == ' ') {
@@ -281,6 +287,7 @@ impl Editor {
     pub fn newline(&mut self) {
         self.record(Group::Other);
         self.delete_selection();
+        self.clamp_cx();
         let line = &self.lines[self.cy];
         let mut indent = line.iter().take_while(|c| **c == ' ').count().min(self.cx);
         let before: String = line[..self.cx].iter().collect();
@@ -300,6 +307,7 @@ impl Editor {
             self.delete_selection();
             return;
         }
+        self.anchor = None; // an empty selection (click, then backspace) must not outlive the edit
         self.record(Group::Deleting);
         if self.cx > 0 {
             self.cx -= 1;
@@ -317,6 +325,7 @@ impl Editor {
             self.delete_selection();
             return;
         }
+        self.anchor = None;
         self.record(Group::Deleting);
         if self.cx < self.lines[self.cy].len() {
             self.lines[self.cy].remove(self.cx);
@@ -730,6 +739,24 @@ mod tests {
         e.backspace();
         assert_eq!(e.text(), "ab");
         assert_eq!((e.cy, e.cx), (0, 1));
+    }
+
+    #[test]
+    fn click_then_backspace_leaves_no_stale_selection() {
+        // click at the end of a line (anchor == cursor), delete a char, then render/copy
+        let mut e = Editor::new("0123456789A\nxy");
+        e.click(5000, 0);
+        assert_eq!(e.cx, 11);
+        e.handle_key(0xff08, false);
+        assert_eq!(e.anchor, None);
+        assert_eq!(e.selected_text(), "");
+        e.click(5000, 0);
+        e.handle_key(0xffff, false); // Delete at end of line
+        e.handle_key(0xff08, false);
+        assert_eq!(e.selected_text(), "");
+        let mut e = Editor::new("abc");
+        e.anchor = Some((0, 9)); // even a stale anchor is harmless
+        assert_eq!(e.selected_text(), "abc"); // clamped, no out-of-range slice
     }
 
     #[test]

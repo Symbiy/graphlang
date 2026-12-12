@@ -28,7 +28,7 @@ const RTLD_NOW: c_int = 2;
 
 static GLOBAL: AtomicBool = AtomicBool::new(false);
 
-/// Was the GPU requested for the whole run (`--gpu` or GRAPHLANG_GPU=1)?
+/// Was the GPU requested for the whole run (`--gpu` or GEPACS_GPU=1)?
 pub fn global() -> bool {
     GLOBAL.load(Ordering::Relaxed)
 }

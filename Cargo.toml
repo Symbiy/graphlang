@@ -1,12 +1,12 @@
 [package]
-name = "graphlang"
+name = "gepacs"
 version = "0.1.0"
 edition = "2021"
-description = "A Desmos-inspired graphing programming language with a fast, parallel plot compiler"
+description = "GEPACS: Graphical Engine for Physical and Computational Simulations, a Desmos-inspired graphing programming language with a fast, parallel plot compiler"
 license = "MIT"
 
 [lib]
-name = "graphlang"
+name = "gepacs"
 path = "src/lib.rs"
 
 [[bin]]

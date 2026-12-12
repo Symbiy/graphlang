@@ -1,0 +1,8 @@
+import "std/vec3" as v;
+
+print(v.add([1,2,3],[4,5,5]));
+print(v.dot([1,1,1],[0,1,-1]));
+print(v.cross([1,2,3],[5,4,1]));
+print(v.length([1,2,3]));
+print(v.normalize([0,3,4]));
+

@@ -1,8 +1,9 @@
-//! GraphLang: a Desmos-inspired graphing programming language.
+//! GEPACS: Graphical Engine for Physical and Computational Simulations, a Desmos-inspired graphing programming language.
 pub mod ast;
 pub mod builtins;
 pub mod editor;
 pub mod fast;
+pub mod input;
 pub mod font;
 pub mod interp;
 pub mod lexer;

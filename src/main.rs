@@ -1,8 +1,8 @@
-use graphlang::{interp::Interp, pack, render};
+use gepacs::{interp::Interp, pack, render};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-const HELP: &str = "GraphLang - a graphing programming language
+const HELP: &str = "GEPACS - Graphical Engine for Physical and Computational Simulations
 
 USAGE:
   gl run <file.gl> [--svg out.svg] [--png out.png] [--size WxH] [--no-window]
@@ -21,8 +21,8 @@ fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_s
     let (mut svg, png) = (svg, png);
     if svg.is_none() && png.is_none() {
         #[cfg(unix)]
-        if allow_window && graphlang::x11::Window::display_available() {
-            match graphlang::gui::run(it, rerun) {
+        if allow_window && gepacs::x11::Window::display_available() {
+            match gepacs::gui::run(it, rerun) {
                 Ok(()) => return Ok(()),
                 Err(e) => eprintln!("note: could not open a window ({e}); writing the graph to a file instead"),
             }
@@ -47,9 +47,9 @@ fn finish(it: &mut Interp, svg: Option<PathBuf>, png: Option<PathBuf>, default_s
 
 fn real_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // GPU evaluation is opt-in: --gpu / GRAPHLANG_GPU=1 here, or gpu(true) in the program
-    let env_on = matches!(std::env::var("GRAPHLANG_GPU").as_deref(), Ok("1" | "true" | "on" | "yes"));
-    graphlang::gpu::set_global((env_on || args.iter().any(|a| a == "--gpu")) && !args.iter().any(|a| a == "--no-gpu"));
+    // GPU evaluation is opt-in: --gpu / GEPACS_GPU=1 here, or gpu(true) in the program
+    let env_on = matches!(std::env::var("GEPACS_GPU").as_deref(), Ok("1" | "true" | "on" | "yes"));
+    gepacs::gpu::set_global((env_on || args.iter().any(|a| a == "--gpu")) && !args.iter().any(|a| a == "--no-gpu"));
 
     // App mode: this executable carries its own program.
     if let Some(bundle) = pack::embedded() {
@@ -116,7 +116,7 @@ fn real_main() -> Result<(), String> {
             let (w, h) = (it.scene.width, it.scene.height);
             let view = render::default_view(&it.scene);
             println!("{file}: {} items, {w}x{h}, {frames} frames", it.scene.items.len());
-            println!("GPU: {}", graphlang::gpu::info());
+            println!("GPU: {}", gepacs::gpu::info());
             let mut cpu_ms = 0.0;
             for gpu in [false, true] {
                 it.scene.gpu = Some(gpu);
@@ -139,7 +139,7 @@ fn real_main() -> Result<(), String> {
             let file = args.get(1).ok_or("usage: gl build <file.gl> -o <output>")?;
             let out = opt("-o").ok_or("missing -o <output>")?;
             let src = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            graphlang::parser::parse(&src)?; // fail early on syntax errors
+            gepacs::parser::parse(&src)?; // fail early on syntax errors
             let files = pack::collect_modules(std::path::Path::new(file), &src)?;
             let n = files.len();
             pack::build(&src, files, std::path::Path::new(&out)).map_err(|e| e.to_string())?;
@@ -154,10 +154,10 @@ fn real_main() -> Result<(), String> {
                     Some(p) if p.exists() => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
                     _ => "title(\"My graph\");\nplot sin(x), \"red\";\n".to_string(),
                 };
-                if !graphlang::x11::Window::display_available() {
+                if !gepacs::x11::Window::display_available() {
                     return Err("gl edit needs a display (DISPLAY is not set)".into());
                 }
-                return graphlang::gui::run_editor(path, text);
+                return gepacs::gui::run_editor(path, text);
             }
             #[cfg(not(unix))]
             Err("gl edit is only available on Linux/Unix".into())
@@ -173,7 +173,7 @@ fn real_main() -> Result<(), String> {
                     return Ok(());
                 }
                 match it.run_repl(&line) {
-                    Ok(Some(v)) if !matches!(v, graphlang::interp::Value::Nil) => println!("{}", v.repr()),
+                    Ok(Some(v)) if !matches!(v, gepacs::interp::Value::Nil) => println!("{}", v.repr()),
                     Ok(_) => {}
                     Err(e) => eprintln!("error: {e}"),
                 }

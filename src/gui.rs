@@ -6,6 +6,7 @@
 //! Graph controls: drag to pan, scroll to zoom at the cursor, arrows pan,
 //! +/- zoom, `r` resets the view.
 use crate::editor::{Editor, KeyResult};
+use crate::input::{key_name, Input};
 use crate::interp::{Interp, Value};
 use std::collections::HashMap;
 use crate::render::{default_view, draw_canvas, Canvas};
@@ -37,6 +38,9 @@ pub struct State {
     pub locked: bool,
     /// Simulation paused (Space / F6).
     pub paused: bool,
+    /// The program reads the keyboard (`key_down` ...): the window's own single-key shortcuts
+    /// (q, Space, arrows, +/-, r) are switched off so they cannot fight the program. Esc and F6 stay.
+    pub keys_captured: bool,
     /// Sliders declared by the program (drawn bottom-left over the graph).
     pub sliders: Vec<SliderDef>,
     sl_drag: Option<usize>,
@@ -48,7 +52,7 @@ pub struct State {
 
 impl State {
     pub fn new(view: View, w: u32, h: u32) -> Self {
-        State { view, home: view, w, h, pane_w: 0, quit_keys: true, locked: false, paused: false, sliders: Vec::new(), sl_drag: None, xlog: false, ylog: false, drag: None }
+        State { view, home: view, w, h, pane_w: 0, quit_keys: true, locked: false, paused: false, keys_captured: false, sliders: Vec::new(), sl_drag: None, xlog: false, ylog: false, drag: None }
     }
 
     /// Width in pixels of the graph area.
@@ -79,6 +83,15 @@ impl State {
             ymin: wy - (wy - v.ymin) * f,
             ymax: wy + (v.ymax - wy) * f,
         });
+    }
+
+    /// Graph coordinates under graph-relative pixel `(gx, gy)` (honours logarithmic axes).
+    pub fn world_at(&self, gx: f64, gy: f64) -> (f64, f64) {
+        let v = self.tv();
+        let wx = v.xmin + gx / self.gw() as f64 * (v.xmax - v.xmin);
+        let wy = v.ymax - gy / self.h as f64 * (v.ymax - v.ymin);
+        let u = |x: f64, log: bool| if log { x.exp() } else { x };
+        (u(wx, self.xlog), u(wy, self.ylog))
     }
 
     fn pan_frac(&mut self, fx: f64, fy: f64) {
@@ -193,12 +206,13 @@ impl State {
             Event::Key { sym, pressed: true, .. } => {
                 let (cx, cy) = (self.gw() as f64 / 2.0, self.h as f64 / 2.0);
                 match sym {
-                    0x71 | 0xff1b if self.quit_keys => Action::Quit,
-                    0x20 | 0xffc3 => {
+                    0x71 if self.quit_keys && !self.keys_captured => Action::Quit,
+                    0xff1b if self.quit_keys => Action::Quit,
+                    0x20 | 0xffc3 if sym == 0xffc3 || !self.keys_captured => {
                         self.paused = !self.paused;
                         Action::Redraw
                     }
-                    _ if self.locked => Action::None,
+                    _ if self.locked || self.keys_captured => Action::None,
                     0x72 => {
                         self.view = self.home;
                         Action::Redraw
@@ -276,6 +290,45 @@ fn draw_sliders(cv: &mut Canvas, sliders: &[SliderDef], ox: i64, h: u32) {
     }
 }
 
+/// Feed one window event into the program-visible input state. `keys_on` is false while the
+/// keyboard belongs to the editor. `ox` is the left edge of the graph area.
+fn feed_input(inp: &mut Input, e: &Event, st: &State, keys_on: bool, now: Instant) {
+    let ox = st.pane_w as f64;
+    let point = |inp: &mut Input, x: i16, y: i16| {
+        let (gx, gy) = (x as f64 - ox, y as f64);
+        let inside = gx >= 0.0 && gx < st.gw() as f64 && gy >= 0.0 && gy < st.h as f64;
+        if inside {
+            inp.set_pointer(st.world_at(gx, gy), (gx, gy), true);
+        } else {
+            let (w, px) = (inp.mouse, inp.mouse_px);
+            inp.set_pointer(w, px, false);
+        }
+        inside
+    };
+    match *e {
+        Event::Motion { x, y, .. } => {
+            point(inp, x, y);
+        }
+        Event::Button { button, x, y, press } => {
+            let inside = point(inp, x, y);
+            // a release always counts (the drag may have left the graph); a press only inside it
+            if inside || !press {
+                inp.button(button, press);
+            }
+        }
+        Event::Key { base, pressed, .. } => {
+            if let Some(name) = key_name(base) {
+                // releases always count, so a key can never get stuck by a focus change
+                if keys_on || !pressed {
+                    inp.key(name, pressed, now);
+                }
+            }
+        }
+        Event::Blur => inp.release_all(),
+        _ => {}
+    }
+}
+
 /// Block for the next event, or until `wake` elapses (then a harmless `Expose` is returned so the
 /// caller can run its timers). `None` for `wake` means wait indefinitely.
 fn wait_event(win: &mut Window, wake: Option<Duration>) -> Result<Option<Event>, String> {
@@ -322,7 +375,7 @@ pub type Rerun<'a> = &'a dyn Fn(&HashMap<String, f64>) -> Result<Interp, String>
 /// it is what makes sliders work in an exported executable.
 pub fn run(it: &mut Interp, rerun: Option<Rerun>) -> Result<(), String> {
     let (w0, h0) = (it.scene.width as u16, it.scene.height as u16);
-    let title = if it.scene.title.is_empty() { "GraphLang".to_string() } else { it.scene.title.clone() };
+    let title = if it.scene.title.is_empty() { "GEPACS".to_string() } else { it.scene.title.clone() };
     let mut win = Window::open(&title, w0, h0)?;
     let mut st = State::new(default_view(&it.scene), w0 as u32, h0 as u32);
     st.locked = it.scene.lock_view;
@@ -332,15 +385,22 @@ pub fn run(it: &mut Interp, rerun: Option<Rerun>) -> Result<(), String> {
     let mut frame = graph_frame(it, &st);
     win.put_image(st.w, st.h, &frame)?;
     let mut last_tick = Instant::now();
+    let mut inp = Input::default();
     loop {
         let hz = it.ticker.as_ref().map(|t| t.1);
-        let first = wait_event(&mut win, tick_wake(hz, st.paused, last_tick))?.ok_or("window closed")?;
+        let wake = match (tick_wake(hz, st.paused, last_tick), inp.next_flush(Instant::now())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let first = wait_event(&mut win, wake)?.ok_or("window closed")?;
         let mut evs = vec![first];
         while let Some(e) = win.next_event(false)? {
             evs.push(e);
         }
         let (mut redraw, mut repaint, mut slider_moved) = (false, false, false);
+        let rev0 = inp.rev;
         for e in evs {
+            feed_input(&mut inp, &e, &st, true, Instant::now());
             match st.handle(e) {
                 Action::Quit => {
                     if let Some(err) = it.callback_err.take() {
@@ -380,6 +440,13 @@ pub fn run(it: &mut Interp, rerun: Option<Rerun>) -> Result<(), String> {
                 }
             }
         }
+        inp.flush(Instant::now());
+        it.input.sync_from(&inp);
+        st.keys_captured = it.input.used_keys;
+        if inp.rev != rev0 && it.input.uses_input() {
+            redraw = true; // a program that reads the mouse/keys follows them even without a ticker
+        }
+        let mut ticked = false;
         if let Some(hz) = it.ticker.as_ref().map(|t| t.1) {
             let el = last_tick.elapsed().as_secs_f64();
             if st.paused {
@@ -390,10 +457,15 @@ pub fn run(it: &mut Interp, rerun: Option<Rerun>) -> Result<(), String> {
                     eprintln!("ticker stopped: {e}");
                 }
                 redraw = true;
+                ticked = true;
             }
         }
         if redraw {
             frame = graph_frame(it, &st);
+        }
+        // one-shot events (presses, releases, wheel) are seen by exactly one tick
+        if ticked || it.ticker.is_none() {
+            inp.clear_edges();
         }
         if redraw || repaint {
             win.put_image(st.w, st.h, &frame)?;
@@ -466,6 +538,8 @@ pub struct Session {
     pane_drag: bool,
     /// Scrollbar being dragged: true = vertical.
     bar_drag: Option<bool>,
+    /// Live mouse/keyboard state for the program (copied into `cur.input` before each tick/draw).
+    inp: Input,
 }
 
 impl Session {
@@ -492,6 +566,7 @@ impl Session {
             slider_vals: HashMap::new(),
             pane_drag: false,
             bar_drag: None,
+            inp: Input::default(),
             clipboard_out: None,
             want_paste: false,
             base_dir: PathBuf::new(),
@@ -561,6 +636,13 @@ impl Session {
     /// Feed one window event. Returns true when the window should close.
     pub fn on_event(&mut self, e: Event) -> bool {
         let pane = self.st.pane_w as i32;
+        // the program sees the mouse over the graph and the keyboard while the graph has focus
+        let rev0 = self.inp.rev;
+        self.st.keys_captured = self.focus == Focus::Graph && self.cur.input.used_keys;
+        feed_input(&mut self.inp, &e, &self.st, self.focus == Focus::Graph, Instant::now());
+        if self.inp.rev != rev0 && self.cur.input.uses_input() && self.cur.ticker.is_none() {
+            self.need_graph = true;
+        }
         match &e {
             Event::Paste(text) => {
                 self.ed.insert_text(text);
@@ -569,7 +651,7 @@ impl Session {
                 self.repaint = true;
                 return false;
             }
-            Event::Key { sym, pressed: true, state } => {
+            Event::Key { sym, pressed: true, state, .. } => {
                 let ctrl = state & 4 != 0;
                 match *sym {
                     0x73 | 0x53 if ctrl => {
@@ -782,11 +864,13 @@ impl Session {
         if self.cur.ticker.is_none() {
             return;
         }
+        self.sync_input();
         self.cur.deadline = Some(Instant::now() + Duration::from_millis(250));
         // print() inside the step replaces the output line each frame, so it shows live values
         self.cur.capture = Some(String::new());
         let r = self.cur.tick(dt);
         self.cur.deadline = None;
+        self.inp.clear_edges(); // each tick sees every press/release/wheel event exactly once
         if let Some(out) = self.cur.capture.take() {
             if !out.is_empty() {
                 self.output = out;
@@ -800,8 +884,21 @@ impl Session {
         self.need_graph = true;
     }
 
+    /// Hand the current mouse/keyboard state to the running program.
+    fn sync_input(&mut self) {
+        self.inp.flush(Instant::now());
+        self.cur.input.sync_from(&self.inp);
+        self.st.keys_captured = self.focus == Focus::Graph && self.cur.input.used_keys;
+    }
+
     /// Advance the simulation if a tick is due. Returns true when it ran.
     pub fn maybe_tick(&mut self, now: Instant) -> bool {
+        // apply key releases that were held back to tell them apart from auto-repeat
+        let rev0 = self.inp.rev;
+        self.inp.flush(now);
+        if self.inp.rev != rev0 && self.cur.input.uses_input() && self.cur.ticker.is_none() {
+            self.need_graph = true;
+        }
         let hz = match &self.cur.ticker {
             Some((_, hz)) => *hz,
             None => return false,
@@ -821,7 +918,11 @@ impl Session {
 
     /// How long the event loop may sleep before the next tick is due.
     pub fn next_wake(&self) -> Option<Duration> {
-        tick_wake(self.cur.ticker.as_ref().map(|t| t.1), self.st.paused, self.last_tick)
+        let t = tick_wake(self.cur.ticker.as_ref().map(|t| t.1), self.st.paused, self.last_tick);
+        match (t, self.inp.next_flush(Instant::now())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Do pending work (re-run, re-tessellate). Returns true when a new frame must be painted.
@@ -831,6 +932,7 @@ impl Session {
         }
         if self.need_graph || self.graph.is_none() {
             // slow user functions must not freeze the window
+            self.sync_input();
             self.cur.deadline = Some(Instant::now() + Duration::from_secs(2));
             self.graph = Some(draw_canvas(&mut self.cur, self.st.view, self.st.gw(), self.st.h));
             self.cur.deadline = None;
@@ -839,6 +941,9 @@ impl Session {
             }
             self.need_graph = false;
             self.repaint = true;
+            if self.cur.ticker.is_none() {
+                self.inp.clear_edges();
+            }
         }
         std::mem::take(&mut self.repaint)
     }
@@ -881,8 +986,8 @@ impl Session {
 pub fn run_editor(path: Option<PathBuf>, text: String) -> Result<(), String> {
     let mut s = Session::new(path.clone(), text);
     let title = match &path {
-        Some(p) => format!("GraphLang - {}", p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()),
-        None => "GraphLang".to_string(),
+        Some(p) => format!("GEPACS - {}", p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()),
+        None => "GEPACS".to_string(),
     };
     let mut win = Window::open(&title, s.st.w as u16, s.st.h as u16)?;
     loop {
@@ -921,7 +1026,7 @@ mod tests {
     }
 
     fn key(sym: u32) -> Event {
-        Event::Key { sym, pressed: true, state: 0 }
+        Event::Key { sym, base: sym, pressed: true, state: 0 }
     }
 
     #[test]
@@ -968,7 +1073,7 @@ mod tests {
     fn type_text(s: &mut Session, text: &str) {
         for ch in text.chars() {
             let sym = if ch == '\n' { 0xff0d } else { ch as u32 };
-            s.on_event(Event::Key { sym, pressed: true, state: 0 });
+            s.on_event(Event::Key { sym, base: sym, pressed: true, state: 0 });
         }
     }
 
@@ -990,13 +1095,13 @@ mod tests {
 
     #[test]
     fn live_runs_cannot_write_files_but_ctrl_enter_can() {
-        let path = std::env::temp_dir().join("graphlang_session_test.txt");
+        let path = std::env::temp_dir().join("gepacs_session_test.txt");
         let _ = std::fs::remove_file(&path);
         let src = format!("write_file(\"{}\", \"hi\"); print(1);", path.display());
         let mut s = Session::new(None, src);
         assert!(s.error.as_ref().unwrap().contains("Ctrl+Enter"));
         assert!(!path.exists());
-        s.on_event(Event::Key { sym: 0xff0d, pressed: true, state: 4 });
+        s.on_event(Event::Key { sym: 0xff0d, base: 0xff0d, pressed: true, state: 4 });
         s.update();
         assert!(s.error.is_none());
         assert!(path.exists());
@@ -1005,9 +1110,9 @@ mod tests {
 
     #[test]
     fn save_writes_the_buffer_and_infinite_loops_do_not_hang() {
-        let path = std::env::temp_dir().join("graphlang_session_save.gl");
+        let path = std::env::temp_dir().join("gepacs_session_save.gl");
         let mut s = Session::new(Some(path.clone()), "plot sin(x);".into());
-        s.on_event(Event::Key { sym: 0x73, pressed: true, state: 4 });
+        s.on_event(Event::Key { sym: 0x73, base: 0x73, pressed: true, state: 4 });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "plot sin(x);");
         let _ = std::fs::remove_file(&path);
         let t = Instant::now();
@@ -1022,7 +1127,7 @@ mod tests {
         s.on_event(Event::Button { button: 1, x: PANE_W as i16 + 50, y: 50, press: true });
         assert!(s.focus == Focus::Graph);
         // typing in graph focus does not edit text
-        s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 0 });
+        s.on_event(Event::Key { sym: 'z' as u32, base: 'z' as u32, pressed: true, state: 0 });
         assert_eq!(s.ed.text(), "plot x;\nplot -x;");
         s.on_event(Event::Button { button: 1, x: 100, y: 20, press: true });
         assert!(s.focus == Focus::Editor);
@@ -1043,7 +1148,7 @@ mod tests {
         s.update();
         assert_eq!(s.ed.text(), "plot Qot -x;");
         // Ctrl+A selects everything, Shift+Left extends from the cursor
-        s.on_event(Event::Key { sym: 0x61, pressed: true, state: 4 });
+        s.on_event(Event::Key { sym: 0x61, base: 0x61, pressed: true, state: 4 });
         assert_eq!(s.ed.selected_text(), "plot Qot -x;");
         // double-click selects a word
         s.on_event(Event::Button { button: 1, x: g + 2 * 7, y: 3, press: true });
@@ -1059,20 +1164,20 @@ mod tests {
         s.ed.anchor = Some((0, 0));
         s.ed.cy = 0;
         s.ed.cx = 4;
-        s.on_event(Event::Key { sym: 0x63, pressed: true, state: 4 }); // Ctrl+C
+        s.on_event(Event::Key { sym: 0x63, base: 0x63, pressed: true, state: 4 }); // Ctrl+C
         assert_eq!(s.clipboard_out.take().as_deref(), Some("plot"));
         assert_eq!(s.ed.text(), "plot x;\nplot -x;");
-        s.on_event(Event::Key { sym: 0x78, pressed: true, state: 4 }); // Ctrl+X
+        s.on_event(Event::Key { sym: 0x78, base: 0x78, pressed: true, state: 4 }); // Ctrl+X
         assert_eq!(s.clipboard_out.take().as_deref(), Some("plot"));
         assert_eq!(s.ed.text(), " x;\nplot -x;");
-        s.on_event(Event::Key { sym: 0x76, pressed: true, state: 4 }); // Ctrl+V asks the window
+        s.on_event(Event::Key { sym: 0x76, base: 0x76, pressed: true, state: 4 }); // Ctrl+V asks the window
         assert!(s.want_paste);
         s.on_event(Event::Paste("plot x^2;\nplot".into()));
         s.update();
         assert_eq!(s.ed.text(), "plot x^2;\nplot x;\nplot -x;");
         assert!(s.error.is_none(), "{:?}", s.error);
         // copying with nothing selected leaves the clipboard alone
-        s.on_event(Event::Key { sym: 0x63, pressed: true, state: 4 });
+        s.on_event(Event::Key { sym: 0x63, base: 0x63, pressed: true, state: 4 });
         assert!(s.clipboard_out.is_none());
     }
 
@@ -1085,15 +1190,15 @@ mod tests {
         s.on_event(Event::Button { button: 1, x: PANE_W as i16 + 10, y: 10, press: true });
         s.on_event(Event::Motion { x: PANE_W as i16 + 200, y: 100, state: 0x100 });
         s.on_event(Event::Button { button: 4, x: PANE_W as i16 + 200, y: 100, press: true });
-        s.on_event(Event::Key { sym: 0x2b, pressed: true, state: 0 });
-        s.on_event(Event::Key { sym: 0xff53, pressed: true, state: 0 });
+        s.on_event(Event::Key { sym: 0x2b, base: 0x2b, pressed: true, state: 0 });
+        s.on_event(Event::Key { sym: 0xff53, base: 0xff53, pressed: true, state: 0 });
         assert_eq!(s.st.view, v);
         // resizing keeps the same world rectangle
         s.on_event(Event::Resize(PANE_W as u16 + 400, 300));
         assert_eq!(s.st.view, v);
         // unlocking (edit the program) frees the view again
         s.ed = Editor::new("plot x;\nview(-3, 3, -2, 2);\nlock_view(false);");
-        s.on_event(Event::Key { sym: 0xffc2, pressed: true, state: 0 });
+        s.on_event(Event::Key { sym: 0xffc2, base: 0xffc2, pressed: true, state: 0 });
         s.update();
         assert!(!s.st.locked);
         s.on_event(Event::Button { button: 1, x: PANE_W as i16 + 10, y: 10, press: true });
@@ -1103,7 +1208,7 @@ mod tests {
 
     #[test]
     fn editor_resolves_imports_relative_to_the_file() {
-        let dir = std::env::temp_dir().join(format!("graphlang_editor_import_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gepacs_editor_import_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("helper.gl"), "fn f(x) { return x * 3; }").unwrap();
         let s = Session::new(Some(dir.join("main.gl")), "import \"helper\" as h;\nplot h.f(x);".into());
@@ -1118,7 +1223,7 @@ mod tests {
         if !Window::display_available() {
             return;
         }
-        let mut w = Window::open("graphlang test", 320, 200).expect("open window");
+        let mut w = Window::open("gepacs test", 320, 200).expect("open window");
         let frame: Vec<u8> = (0..320 * 200).flat_map(|i| [(i % 256) as u8, 0x40, 0x80, 0]).collect();
         w.put_image(320, 200, &frame).expect("put_image");
         let ev = w.synthetic_button(4, 12, 34, true);
@@ -1133,10 +1238,10 @@ mod tests {
         assert_eq!(got, Some(Event::Button { button: 4, x: 12, y: 34, press: true }));
     }
 
-    /// Writes /tmp/graphlang_editor_frame.png so the rendered editor can be inspected.
+    /// Writes /tmp/gepacs_editor_frame.png so the rendered editor can be inspected.
     #[test]
     fn render_editor_frame_to_png() {
-        let src = "`A multi-line comment in backticks:\nit can span lines.`\ntitle(format(\"{} demo\", \"GraphLang\"));\nlet a = 2;   // line comments still work\nplot a*sin(x), \"red\";\nplot cos(x) / (1 + x^2);\nfn sq(n) {\n    return n * n;\n}\nprint(format(\"sq(7) = {}\", sq(7)));\nimplicit(|x, y| x^2 + y^2 - 25, \"green\");\nview(-8, 8, -5, 5);\nlock_view(true);";
+        let src = "`A multi-line comment in backticks:\nit can span lines.`\ntitle(format(\"{} demo\", \"GEPACS\"));\nlet a = 2;   // line comments still work\nplot a*sin(x), \"red\";\nplot cos(x) / (1 + x^2);\nfn sq(n) {\n    return n * n;\n}\nprint(format(\"sq(7) = {}\", sq(7)));\nimplicit(|x, y| x^2 + y^2 - 25, \"green\");\nview(-8, 8, -5, 5);\nlock_view(true);";
         let mut s = Session::new(None, src.into());
         s.ed.cy = 5;
         s.ed.cx = 12;
@@ -1146,7 +1251,7 @@ mod tests {
         let bgra = s.frame();
         let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         let png = crate::render::encode_png(s.st.w as usize, s.st.h as usize, &rgb);
-        std::fs::write(std::env::temp_dir().join("graphlang_editor_frame.png"), png).unwrap();
+        std::fs::write(std::env::temp_dir().join("gepacs_editor_frame.png"), png).unwrap();
     }
 
     fn slider_click(s: &mut Session, frac: f64) {
@@ -1170,7 +1275,7 @@ mod tests {
         slider_click(&mut s, 0.25);
         assert_eq!(s.cur.globals.get("a").unwrap().display(), "2.5");
         // editing the code re-runs it, and the slider keeps the value the user chose
-        s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 0 });
+        s.on_event(Event::Key { sym: 'z' as u32, base: 'z' as u32, pressed: true, state: 0 });
         s.update();
         assert_eq!(s.cur.globals.get("a").unwrap().display(), "2.5");
         assert_eq!(s.st.sliders[0].value, 2.5);
@@ -1189,19 +1294,19 @@ mod tests {
         assert_eq!(s.output.trim(), "n=4 g=10", "state kept, new slider value seen, print shows the current values");
     }
 
-    /// Writes /tmp/graphlang_sliders_frame.png (editor + sliders + live print + paused badge).
+    /// Writes /tmp/gepacs_sliders_frame.png (editor + sliders + live print + paused badge).
     #[test]
     fn render_slider_frame_to_png() {
         let src = "let a = slider(0, 5, 2, 0.1);\nlet b = slider(-3, 3, 0.5);\nlet t = 0;\nplot a*sin(x) + b, rgb(30, 90, 200), 3;\nx > 4, \"orange\", 0.3;\nfn step(dt) { t += dt; print(\"t = \" + str(t)); hud(10, 10, \"t = \" + str(t), 16); }\nticker(step, 60);\nview(-10, 10, -8, 8);";
         let mut s = Session::new(None, src.into());
         s.update();
         s.tick_now(0.5);
-        s.on_event(Event::Key { sym: 0xffc3, pressed: true, state: 0 });
+        s.on_event(Event::Key { sym: 0xffc3, base: 0xffc3, pressed: true, state: 0 });
         s.update();
         let bgra = s.frame();
         let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         let png = crate::render::encode_png(s.st.w as usize, s.st.h as usize, &rgb);
-        std::fs::write(std::env::temp_dir().join("graphlang_sliders_frame.png"), png).unwrap();
+        std::fs::write(std::env::temp_dir().join("gepacs_sliders_frame.png"), png).unwrap();
     }
 
     #[test]
@@ -1210,7 +1315,7 @@ mod tests {
         s.update();
         let type_str = |s: &mut Session, t: &str| {
             for c in t.chars() {
-                s.on_event(Event::Key { sym: c as u32, pressed: true, state: 0 });
+                s.on_event(Event::Key { sym: c as u32, base: c as u32, pressed: true, state: 0 });
             }
         };
         s.ed.cy = 0;
@@ -1218,19 +1323,19 @@ mod tests {
         type_str(&mut s, " plot 2*x;");
         s.update();
         assert_eq!(s.cur.scene.items.len(), 2);
-        s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 4 });
+        s.on_event(Event::Key { sym: 'z' as u32, base: 'z' as u32, pressed: true, state: 4 });
         s.update();
-        s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 4 });
+        s.on_event(Event::Key { sym: 'z' as u32, base: 'z' as u32, pressed: true, state: 4 });
         s.update();
         assert!(s.ed.text().len() < "plot x; plot 2*x;".len());
         for _ in 0..10 {
-            s.on_event(Event::Key { sym: 'z' as u32, pressed: true, state: 4 });
+            s.on_event(Event::Key { sym: 'z' as u32, base: 'z' as u32, pressed: true, state: 4 });
         }
         s.update();
         assert_eq!(s.ed.text(), "plot x;");
         assert_eq!(s.cur.scene.items.len(), 1, "the graph follows the undo");
-        s.on_event(Event::Key { sym: 'y' as u32, pressed: true, state: 4 });
-        s.on_event(Event::Key { sym: 'Z' as u32, pressed: true, state: 5 }); // Ctrl+Shift+Z
+        s.on_event(Event::Key { sym: 'y' as u32, base: 'y' as u32, pressed: true, state: 4 });
+        s.on_event(Event::Key { sym: 'Z' as u32, base: 'Z' as u32, pressed: true, state: 5 }); // Ctrl+Shift+Z
         s.update();
         assert!(s.ed.text().len() > "plot x;".len());
     }
@@ -1270,4 +1375,77 @@ mod tests {
         s.on_event(Event::Button { button: 1, x: pane - 9, y: 5000, press: false });
         assert_eq!(s.bar_drag, None);
     }
+    fn num_global(s: &Session, n: &str) -> f64 {
+        match s.cur.globals.get(n) {
+            Some(Value::Num(v)) => v,
+            other => panic!("{n} = {:?}", other.map(|v| v.repr())),
+        }
+    }
+
+    #[test]
+    fn programs_read_mouse_and_keyboard() {
+        let src = "let x = 0; let hits = 0; let mx = 0; let my = 0; let wheel = 0; let right = false;\n\
+                   fn step(dt) { if key_down(\"d\") { x += 1; } if mouse_pressed() { hits += 1; }\n\
+                   mx = mouse_x(); my = mouse_y(); wheel += mouse_wheel(); right = mouse_down(\"right\"); }\n\
+                   lock_view(true); view(-10, 10, -5, 5); ticker(step, 60);";
+        let mut s = Session::new(None, src.to_string());
+        s.update();
+        let pane = s.st.pane_w as i16;
+        let (gw, h) = (s.st.gw() as i16, s.st.h as i16);
+        // click in the middle of the graph: focuses it and is seen by exactly one tick
+        let (cx, cy) = (pane + gw / 2, h / 2);
+        s.on_event(Event::Motion { x: cx, y: cy, state: 0 });
+        s.on_event(Event::Button { button: 1, x: cx, y: cy, press: true });
+        s.on_event(Event::Button { button: 4, x: cx, y: cy, press: true });
+        s.on_event(Event::Button { button: 3, x: cx, y: cy, press: true });
+        s.on_event(Event::Key { sym: 'd' as u32, base: 'd' as u32, pressed: true, state: 0 });
+        s.tick_now(0.016);
+        s.tick_now(0.016);
+        assert_eq!(num_global(&s, "hits"), 1.0, "a press is seen by one tick only");
+        assert_eq!(num_global(&s, "x"), 2.0, "held key is down on every tick");
+        assert_eq!(num_global(&s, "wheel"), 1.0);
+        assert!(matches!(s.cur.globals.get("right"), Some(Value::Bool(true))));
+        assert!(num_global(&s, "mx").abs() < 0.1 && num_global(&s, "my").abs() < 0.1, "centre of the graph is the origin");
+        // top-left corner of the graph area
+        s.on_event(Event::Motion { x: pane, y: 0, state: 0 });
+        s.tick_now(0.016);
+        assert!((num_global(&s, "mx") + 10.0).abs() < 0.05 && (num_global(&s, "my") - 5.0).abs() < 0.05);
+        // release is applied after the auto-repeat grace period
+        s.on_event(Event::Key { sym: 'd' as u32, base: 'd' as u32, pressed: false, state: 0 });
+        std::thread::sleep(Duration::from_millis(40));
+        s.maybe_tick(Instant::now());
+        let x = num_global(&s, "x");
+        s.tick_now(0.016);
+        assert_eq!(num_global(&s, "x"), x, "key is up");
+        // the keyboard was read, so single-key window shortcuts are off (no panning/zoom on keys)
+        assert!(s.st.keys_captured);
+    }
+
+    #[test]
+    fn editor_typing_is_not_game_input() {
+        let src = "let x = 0; fn step(dt) { if key_down(\"a\") { x += 1; } } ticker(step, 60);";
+        let mut s = Session::new(None, src.to_string());
+        s.update();
+        s.tick_now(0.016); // the program has now asked about keys
+        // focus is in the editor: typing 'a' goes to the text, not to the program
+        s.on_event(Event::Key { sym: 'a' as u32, base: 'a' as u32, pressed: true, state: 0 });
+        s.tick_now(0.016);
+        assert_eq!(num_global(&s, "x"), 0.0);
+    }
+
+    #[test]
+    fn static_program_follows_the_mouse_and_focus_loss_releases_keys() {
+        let mut s = Session::new(None, "plot x * mouse_x();".to_string());
+        s.update();
+        s.on_event(Event::Button { button: 1, x: s.st.pane_w as i16 + 10, y: 10, press: true });
+        s.update();
+        assert!(s.cur.input.uses_input());
+        s.update();
+        s.on_event(Event::Motion { x: s.st.pane_w as i16 + 50, y: 50, state: 0 });
+        assert!(s.update(), "moving the mouse redraws a program that reads it");
+        s.on_event(Event::Key { sym: 'w' as u32, base: 'w' as u32, pressed: true, state: 0 });
+        s.on_event(Event::Blur);
+        assert!(s.inp.keys.is_empty());
+    }
+
 }

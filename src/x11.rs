@@ -14,10 +14,13 @@ use std::os::unix::net::UnixStream;
 pub enum Event {
     Expose,
     Resize(u16, u16),
-    Key { sym: u32, pressed: bool, state: u16 },
+    /// `sym` honours Shift/Caps Lock; `base` is the same physical key unshifted (for game-style input).
+    Key { sym: u32, base: u32, pressed: bool, state: u16 },
     Button { button: u8, x: i16, y: i16, press: bool },
     Motion { x: i16, y: i16, state: u16 },
     Close,
+    /// The window lost keyboard focus.
+    Blur,
     /// Text pasted from the clipboard (answer to `request_paste`).
     Paste(String),
     // Selection protocol traffic; handled inside `next_event`, never returned to callers.
@@ -342,8 +345,8 @@ impl Window {
     }
 
     fn create(&mut self, title: &str, w: u16, h: u16) -> Result<(), String> {
-        // events: KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion|Exposure|StructureNotify
-        let events: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000;
+        // events: KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion|Exposure|StructureNotify|FocusChange
+        let events: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000 | 0x200000;
         let mut r = vec![1, self.depth, 0, 0];
         p32(&mut r, self.wid);
         p32(&mut r, self.root);
@@ -451,10 +454,11 @@ impl Window {
         Some(match ty {
             2 | 3 => {
                 let state = g16(p, 28);
-                Event::Key { sym: self.keysym(p[1], state), pressed: ty == 2, state }
+                Event::Key { sym: self.keysym(p[1], state), base: self.keysym(p[1], 0), pressed: ty == 2, state }
             }
             4 | 5 => Event::Button { button: p[1], x: g16(p, 24) as i16, y: g16(p, 26) as i16, press: ty == 4 },
             6 => Event::Motion { x: g16(p, 24) as i16, y: g16(p, 26) as i16, state: g16(p, 28) },
+            10 => Event::Blur,
             12 => Event::Expose,
             22 => Event::Resize(g16(p, 20), g16(p, 22)),
             29 => Event::SelClear,

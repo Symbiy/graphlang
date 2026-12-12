@@ -13,6 +13,7 @@ const OTHERS: &[&str] = &[
     "ends_with", "chars", "read_file", "write_file", "append_file", "exists", "lines", "list_dir",
     "remove_file", "input", "time", "random", "randint", "normal", "seed", "exit", "type", "assert", "min", "max", "log", "plot",
     "wave_init", "wave_step", "wave_get", "wave_image", "wave_norm", "points", "polygon", "image", "image_flat", "line", "parametric", "implicit", "view", "title", "size", "grid", "lock_view", "rgb", "rgba", "hsl", "text", "hud", "region", "background", "gpu", "gpu_info", "ticks", "axes", "slider", "ticker", "stop_ticker", "sim_time",
+    "mouse_x", "mouse_y", "mouse_pos", "mouse_pixel", "mouse_inside", "mouse_down", "mouse_pressed", "mouse_released", "mouse_wheel", "key_down", "key_pressed", "key_released", "keys_down",
     "format", "find", "count", "repeat", "pad_left", "pad_right", "ord", "chr",
 ];
 
@@ -396,6 +397,23 @@ fn pad(a: &[Value], name: &str, left: bool) -> Res<Value> {
     Ok(Value::str(if left { format!("{padding}{s}") } else { format!("{s}{padding}") }))
 }
 
+/// Mouse button argument: 1/2/3 or "left"/"middle"/"right" (default: left).
+fn mouse_button(v: Option<&Value>, name: &str) -> Res<u8> {
+    match v {
+        None => Ok(1),
+        Some(Value::Str(t)) => match t.to_lowercase().as_str() {
+            "left" => Ok(1),
+            "middle" => Ok(2),
+            "right" => Ok(3),
+            _ => Err(format!("{name}: unknown button '{t}' (use 1/2/3 or \"left\", \"middle\", \"right\")")),
+        },
+        Some(v) => match to_f(v) {
+            Ok(n) if n == 1.0 || n == 2.0 || n == 3.0 => Ok(n as u8),
+            _ => Err(format!("{name}: button must be 1 (left), 2 (middle) or 3 (right)")),
+        },
+    }
+}
+
 fn side_effect(it: &Interp, name: &str) -> Res<()> {
     if it.allow_side_effects {
         Ok(())
@@ -697,6 +715,49 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
             arity(&a, 0, 0, name)?;
             it.ticker = None;
             Ok(Nil)
+        }
+        "mouse_x" | "mouse_y" | "mouse_pos" | "mouse_pixel" | "mouse_inside" | "mouse_wheel" => {
+            arity(&a, 0, 0, name)?;
+            it.input.used_mouse = true;
+            let m = &it.input;
+            Ok(match name {
+                "mouse_x" => Num(m.mouse.0),
+                "mouse_y" => Num(m.mouse.1),
+                "mouse_pos" => Value::list(vec![Num(m.mouse.0), Num(m.mouse.1)]),
+                "mouse_pixel" => Value::list(vec![Num(m.mouse_px.0), Num(m.mouse_px.1)]),
+                "mouse_inside" => Bool(m.inside),
+                _ => Num(m.wheel),
+            })
+        }
+        "mouse_down" | "mouse_pressed" | "mouse_released" => {
+            arity(&a, 0, 1, name)?;
+            it.input.used_mouse = true;
+            let bit = 1u8 << (mouse_button(a.first(), name)? - 1);
+            let m = &it.input;
+            Ok(Bool(match name {
+                "mouse_down" => m.buttons,
+                "mouse_pressed" => m.b_pressed,
+                _ => m.b_released,
+            } & bit
+                != 0))
+        }
+        "key_down" | "key_pressed" | "key_released" => {
+            arity(&a, 1, 1, name)?;
+            it.input.used_keys = true;
+            let k = crate::input::canonical_key(&string(&a, 0, name)?);
+            let m = &it.input;
+            Ok(Bool(match name {
+                "key_down" => m.keys.contains(&k),
+                "key_pressed" => m.pressed.contains(&k),
+                _ => m.released.contains(&k),
+            }))
+        }
+        "keys_down" => {
+            arity(&a, 0, 0, name)?;
+            it.input.used_keys = true;
+            let mut ks: Vec<&String> = it.input.keys.iter().collect();
+            ks.sort();
+            Ok(Value::list(ks.into_iter().map(|k| Value::str(k.as_str())).collect()))
         }
         "sim_time" => {
             arity(&a, 0, 0, name)?;
@@ -1033,7 +1094,7 @@ pub fn call(it: &mut Interp, name: &'static str, a: Vec<Value>) -> Res<Value> {
             arity(&a, 0, 0, name)?;
             let on = it.scene.gpu.unwrap_or_else(crate::gpu::global);
             if !on {
-                return Ok(Value::str("off (use gpu(true), --gpu or GRAPHLANG_GPU=1 to enable)"));
+                return Ok(Value::str("off (use gpu(true), --gpu or GEPACS_GPU=1 to enable)"));
             }
             Ok(Value::str(format!("on: {}", crate::gpu::info())))
         }
